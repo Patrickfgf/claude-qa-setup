@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.md diff=markdown
+# Daily logs from two sessions on the same day are joined, not conflicted.
+# Never widen this to _open-todos.md: a union merge there resurrects closed TODOs.
+logs/*/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*.md merge=union
