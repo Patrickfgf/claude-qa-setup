@@ -18,7 +18,7 @@ In order, and only after every check passed (nothing is written before that):
 The vendored items are copies, not links, so nothing changed in ~/.claude flows back into
 this public repo by accident. Only the brain stack is linked.
 
-Usage:  python install.py [--with PACK[,PACK...] | --with none] [--dry-run] [--force]
+Usage:  python install.py [--with PACK [PACK...] | --with none] [--dry-run] [--force]
         (on Windows: py -3 install.py). Packs are the folders of optional/. Without --with,
         the packs of the previous install are kept. --force is passed to the linker.
 Env overrides (for testing): CLAUDE_DIR, BRAIN_DIR.

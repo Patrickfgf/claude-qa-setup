@@ -54,18 +54,21 @@ Fora do padrão para não inflar o contexto. Instale só o que o projeto usa:
 
 | Pack | Conteúdo |
 |---|---|
-| `ts-react` | testes e padrões de React/TypeScript/Vite, reviewers de TS e React, `/build-fix` |
-| `django-fastapi` | padrões, segurança e TDD de Django e FastAPI, reviewers |
+| `ts-react` | testes e padrões de React/TypeScript/Vite, reviewers de TS e React, `/build-fix`, `/react-review`, `/react-test` |
+| `django-fastapi` | padrões de Django e FastAPI; segurança, TDD e verificação de Django; reviewers e `/fastapi-review` |
 | `jira` | skill e comando `/jira` (Jira da empresa via MCP ou REST) |
 | `docker` | padrões de Docker, agents `docker-expert` e `devops-engineer` |
 | `data-advanced` | agents `data-engineer` e `data-scientist` |
 | `extras` | depurador interativo (DAP), testes E2E de app desktop Windows, plano de capability |
 
 ```powershell
-py -3 install.py --with jira,docker   # define a lista inteira de packs
+py -3 install.py --with jira docker   # define a lista inteira de packs
 py -3 install.py                      # sem --with: mantém os packs da última vez
 py -3 install.py --with none          # remove todos os packs
 ```
+
+Um pack que sai da lista tem os arquivos dele removidos de `~/.claude`; o que você tinha
+editado vai antes para `~/.claude/backups/install-<data>/`.
 
 ## O que vem no padrão
 
@@ -79,8 +82,8 @@ py -3 install.py --with none          # remove todos os packs
   os demais usam Sonnet.
 - **Commands**: `/plan`, `/code-review`, `/python-review`, `/test-coverage`, `/red` (fase RED do
   TDD), `/eda`, `/sql-review`, `/notebook-review`, `/postmortem`, `/why-this`, `/aside`.
-- **Rules**: estilo, testes, segurança, git e revisão (comuns), Python, e testes/segurança de
-  TypeScript e web.
+- **Rules**: comuns (estilo, testes, segurança, git e revisão, entre outras), Python,
+  segurança e testes de TypeScript, e performance web.
 
 ## Segurança e privacidade
 
@@ -95,12 +98,14 @@ py -3 install.py --with none          # remove todos os packs
 - `settings.base.json` só libera `git status` sem perguntar. `pytest` fica de fora de propósito: ele
   executa o `conftest.py` de qualquer repo, então libere por projeto em `.claude/settings.json`.
 - As regras de `settings.base.json` negam leitura de `.env`, `*.pem` e `*.key` e comandos
-  destrutivos (`rm -rf`, `git push --force`, `git reset --hard`, ...).
+  destrutivos (`rm -rf`, `git push --force`, `git reset --hard`, ...). São regras por
+  **prefixo** do comando: uma rede contra acidente, não uma barreira (`rm -r -v -f` passa).
 - Este repo é público. Não faça push a partir do notebook da empresa.
 
 ## Plugins e MCP (opcional, se a TI permitir)
 
-Nada aqui depende de plugin. Se a conta da empresa permitir:
+O setup funciona sem plugin nem MCP; alguns skills (os de navegador, por exemplo) rendem mais
+com eles. Se a conta da empresa permitir:
 
 - **MCP DuckDB**, para consultar CSV/Parquet local com SQL (precisa do `uv`):
   ```powershell
@@ -120,7 +125,8 @@ avançou, rode `py -3 install.py` para copiar os itens novos.
 
 ## Desfazer
 
-- Backups: `~/.claude/backups/install-*` (itens) e `~/.claude/settings.json.bak-*`.
+- Backups: `~/.claude/backups/install-*` (itens), `~/.claude/backups/link-*` (o que havia no
+  lugar dos links) e `~/.claude/settings.json.bak-*`.
 - Os links se removem **sem apagar o alvo** com
   `cmd /c rmdir "%USERPROFILE%\.claude\scripts"` (o mesmo vale para `skills\resume` e
   `skills\end-session`). Não use `Remove-Item -Recurse` num junction: ele pode apagar o
