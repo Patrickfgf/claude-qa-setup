@@ -13,7 +13,7 @@ This command enforces test-driven development for React using React Testing Libr
 3. **Run Tests**: Verify they fail for the right reason
 4. **Implement Minimal Code**: Just enough to pass — GREEN
 5. **Refactor**: Improve while keeping tests green
-6. **Check Coverage**: Hit the targets in [rules/react/testing.md](../rules/react/testing.md)
+6. **Check Coverage**: Hit the coverage targets listed below
 
 ## When to Use
 
@@ -254,12 +254,11 @@ CI=true vitest run --coverage
 
 ## Related Commands
 
-- `/react-build` — fix build errors before running tests
+- `/build-fix` — fix build errors before running tests
 - `/react-review` — review after implementation
 - `verification-loop` skill — full verification loop
 
 ## Related
 
 - Skills: `skills/react-testing/`, `skills/tdd-workflow/`, `skills/accessibility/`, `skills/e2e-testing/`
-- Rules: `rules/react/testing.md`
 - Agents: `react-reviewer` (reviews test quality), `tdd-guide` (enforces TDD process)

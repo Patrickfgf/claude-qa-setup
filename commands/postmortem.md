@@ -75,7 +75,6 @@ Use this exact structure:
 
 If the user wants action after the report, they can:
 - Ask to fix specific 🔴 items
-- Run `/scaffold-doc adr` (or similar) for ADR candidates
 - Save 🧠 lessons via the auto-memory system
 
 ### 5. Honest > performative

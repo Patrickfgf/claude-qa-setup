@@ -7,11 +7,9 @@ The Feature Implementation Workflow describes the development pipeline: research
 ## Feature Implementation Workflow
 
 0. **Research & Reuse** _(mandatory before any new implementation)_
-   - **GitHub code search first:** Run `gh search repos` and `gh search code` to find existing implementations, templates, and patterns before writing anything new.
-   - **Library docs second:** Use Context7 or primary vendor docs to confirm API behavior, package usage, and version-specific details before implementing.
-   - **Exa only when the first two are insufficient:** Use Exa for broader web research or discovery after GitHub search and primary docs.
-   - **Check package registries:** Search npm, PyPI, crates.io, and other registries before writing utility code. Prefer battle-tested libraries over hand-rolled solutions.
-   - **Search for adaptable implementations:** Look for open-source projects that solve 80%+ of the problem and can be forked, ported, or wrapped.
+   - **The repo itself first:** Search the current codebase for existing helpers, fixtures, and patterns before writing anything new.
+   - **Installed package source and docs second:** Read the installed package's source, docstrings, and `--help`/`help()` output to confirm API behavior and version-specific details. Use official vendor docs opened by the human when needed; Context7 only if approved by IT.
+   - **Check package registries:** Search PyPI, npm, and other registries via the CLI (`pip index versions`, `pip download --no-deps`, `npm view`) before writing utility code. Prefer battle-tested libraries over hand-rolled solutions.
    - Prefer adopting or porting a proven approach over writing net-new code when it meets the requirement.
 
 1. **Plan First**

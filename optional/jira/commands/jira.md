@@ -80,7 +80,7 @@ Recommended Next Steps:
 This command requires Jira credentials. Choose one:
 
 **Option A — MCP Server (recommended):**
-Add `jira` to your `mcpServers` config (see `mcp-configs/mcp-servers.json` for the template).
+Add `jira` to your `mcpServers` config (see the `jira-integration` skill for the template).
 
 **Option B — Environment variables:**
 ```bash
@@ -103,4 +103,3 @@ After analyzing a ticket:
 ## Related
 
 - **Skill:** `skills/jira-integration/`
-- **MCP config:** `mcp-configs/mcp-servers.json` → `jira`

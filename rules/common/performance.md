@@ -1,8 +1,11 @@
 # Performance Optimization
 
-> Model routing lives in `~/.claude/CLAUDE.md` ("Workflows e subagentes"), which
-> routes by task difficulty rather than by model name. Do not duplicate it here:
-> a hardcoded model lineup goes stale every release.
+## Model Routing
+
+Route by task difficulty, not by project importance:
+- **Haiku**: mechanical work (extract, parse, classify, format, summarize a file)
+- **Sonnet**: most work (code, review, tests, debugging)
+- **Opus**: only final synthesis or hard decisions, with few agents
 
 ## Context Window Management
 
@@ -36,7 +39,6 @@ For complex tasks requiring deep reasoning:
 ## Build Troubleshooting
 
 If build fails:
-1. Use **ecc:build-error-resolver** agent
-2. Analyze error messages
-3. Fix incrementally
-4. Verify after each fix
+1. Analyze error messages
+2. Fix incrementally
+3. Verify after each fix

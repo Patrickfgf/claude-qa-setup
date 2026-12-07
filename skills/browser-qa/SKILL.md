@@ -16,7 +16,7 @@ origin: ECC
 
 ## How It Works
 
-Uses the browser automation MCP (claude-in-chrome, Playwright, or Puppeteer) to interact with live pages like a real user.
+Uses the browser automation MCP (Playwright MCP, chrome-devtools-mcp, or Puppeteer) to interact with live pages like a real user.
 
 ### Phase 1: Smoke Test
 ```
@@ -80,8 +80,8 @@ Uses the browser automation MCP (claude-in-chrome, Playwright, or Puppeteer) to 
 ## Integration
 
 Works with any browser MCP:
-- `mChild__claude-in-chrome__*` tools (preferred — uses your actual Chrome)
-- Playwright via `mcp__browserbase__*`
+- `mcp__plugin_chrome-devtools-mcp_chrome-devtools__*` tools
+- Playwright via `mcp__plugin_playwright_playwright__*`
 - Direct Puppeteer scripts
 
 Pair with `/canary-watch` for post-deploy monitoring.

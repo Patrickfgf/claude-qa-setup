@@ -157,7 +157,7 @@ Recommendation: FAIL: Block merge until CRITICAL issue is fixed
 
 ## Integration with Other Commands
 
-- Run `/react-build` first if the build is broken
+- Run `/build-fix` first if the build is broken
 - Run `/react-test` to ensure component tests pass
 - Run `/react-review` before merging
 - Use `/code-review` for non-React-specific concerns on the same PR
@@ -167,4 +167,3 @@ Recommendation: FAIL: Block merge until CRITICAL issue is fixed
 - Agent: `agents/react-reviewer.md`
 - Companion agent: `agents/typescript-reviewer.md` (run alongside for TSX/JSX PRs)
 - Skills: `skills/react-patterns/`, `skills/react-testing/`, `skills/accessibility/`
-- Rules: `rules/react/`

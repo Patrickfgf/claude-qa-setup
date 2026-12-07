@@ -19,7 +19,7 @@ Three modes of protection:
 
 ### Mode 1: Careful Mode
 
-Intercepts destructive commands before execution and warns:
+Checks destructive commands before running them and warns:
 
 ```
 Watched patterns:
@@ -66,10 +66,4 @@ Agents can read anything but only write to `src/api/`. Destructive commands are 
 
 ## Implementation
 
-Uses PreToolUse hooks to intercept Bash, Write, Edit, and MultiEdit tool calls. Checks the command/path against the active rules before allowing execution.
-
-## Integration
-
-- Enable by default for `codex -a never` sessions
-- Pair with observability risk scoring in ECC 2.0
-- Logs all blocked actions to `~/.claude/safety-guard.log`
+Before any Bash, Write, Edit, or MultiEdit tool call, check the command/path against the active rules and ask for confirmation or refuse. This is enforced by following the instructions, not by an installed hook.

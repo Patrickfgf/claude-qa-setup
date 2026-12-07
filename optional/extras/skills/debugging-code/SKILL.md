@@ -28,12 +28,6 @@ From Homebrew (macOS)
 brew install AlmogBaku/tap/dap
 ```
 
-Installer script:
-
-```bash
-bash scripts/install-dap.sh
-```
-
 Install from sources:
 
 ```bash

@@ -36,4 +36,4 @@ Fix: Concrete change to make.
 - Agent: `fastapi-reviewer`
 - Skill: `fastapi-patterns`
 - Command: `/python-review`
-- Skill: `security-scan`
+- Skill: `security-review`
