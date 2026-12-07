@@ -163,8 +163,77 @@ def test_removing_a_secret_is_allowed(repo):
 
 def test_a_commit_after_cd_is_detected(repo):
     stage(repo, "app.py", "KEY = '%s'\n" % FAKE_AWS_KEY)
+    (repo / "sub").mkdir()
 
     out = run_guard(commit_payload(repo, 'cd sub && git commit -m "x"'))
+
+    assert out.returncode == 2
+
+
+# The hook runs BEFORE the command: in `git add x && git commit`, x is not staged yet.
+def test_git_add_in_the_same_command_is_checked_before_it_runs(repo):
+    (repo / "app.py").write_text("KEY = '%s'\n" % FAKE_AWS_KEY, encoding="utf-8")
+
+    out = run_guard(commit_payload(repo, 'git add app.py && git commit -m "x"'))
+
+    assert out.returncode == 2, out.stderr
+
+
+def test_an_untracked_env_file_blocks_git_add_all_and_commit(repo):
+    (repo / ".env").write_text("DB_URL=x\n", encoding="utf-8")
+
+    out = run_guard(commit_payload(repo, 'git add -A && git commit -m "x"'))
+
+    assert out.returncode == 2 and ".env" in out.stderr
+
+
+def test_a_pathspec_commit_checks_the_working_tree(repo):
+    (repo / "README.md").write_text("seed\nKEY = '%s'\n" % FAKE_AWS_KEY, encoding="utf-8")
+
+    out = run_guard(commit_payload(repo, 'git commit README.md -m "x"'))
+
+    assert out.returncode == 2
+
+
+def test_a_secret_file_staged_as_a_rename_blocks(repo):
+    stage(repo, "notes.txt", "x\n")
+    git(repo, "commit", "-q", "-m", "notes")
+    git(repo, "mv", "notes.txt", "server.pem")
+
+    out = run_guard(commit_payload(repo))
+
+    assert out.returncode == 2 and "server.pem" in out.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'bash -c "git commit -m x"',
+        "git --no-pager commit -m x",
+        "git -c user.name=qa commit -m x",
+        "GIT_AUTHOR_NAME=qa git commit -m x",
+    ],
+)
+def test_commit_spellings_are_all_detected(repo, command):
+    stage(repo, "app.py", "KEY = '%s'\n" % FAKE_AWS_KEY)
+
+    out = run_guard(commit_payload(repo, command))
+
+    assert out.returncode == 2, command
+
+
+def test_a_git_command_that_only_mentions_commit_is_not_scanned(repo):
+    stage(repo, "app.py", "KEY = '%s'\n" % FAKE_AWS_KEY)
+
+    out = run_guard(commit_payload(repo, "git log --grep=commit"))
+
+    assert (out.returncode, out.stdout) == (0, "")
+
+
+def test_an_added_line_that_looks_like_a_diff_header_does_not_hide_the_next_line(repo):
+    stage(repo, "app.py", "++ /dev/null\nKEY = '%s'\n" % FAKE_AWS_KEY)
+
+    out = run_guard(commit_payload(repo))
 
     assert out.returncode == 2
 

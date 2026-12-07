@@ -12,13 +12,17 @@ Two tiers, so a QA repo full of test fixtures stays usable:
          (AWS access key, private key header, GitHub/Slack/Stripe live/Anthropic tokens).
   ASK    a hard-coded password/secret/token literal: often a test fixture, sometimes real.
 
-Only ADDED lines are scanned, so deleting a secret is never blocked. The reason names the
-file, the line and the kind of match, never the value: the value must not reach the
-model's context. Internal errors fail open (exit 1, a visible notice), so a bug here cannot
-stop every commit.
+The hook runs BEFORE the command. When the command can change what gets committed
+(`git add ... && git commit`, `commit -a`, `commit <paths>`, `--include`/`--only`), the
+index is not final yet, so the guard scans the working tree against HEAD plus untracked
+files: an over-approximation that may flag a file the commit would not take. Only ADDED
+lines are scanned, so deleting a secret is never blocked. Findings name the file, line
+and kind, never the value. A command it cannot parse, a git that fails, or an internal
+error all fall back to "ask", never to a silent allow.
 
-Usage (settings.json): {"matcher": "Bash", "hooks": [{"type": "command",
-  "command": "\"<python>\" \"~/.claude/scripts/secret_guard.py\""}]}
+Not covered: git aliases (`git ci`) and commits made outside Claude's Bash tool.
+A git pre-commit hook would see the final index, but on Windows it needs per-repo
+installs or a global core.hooksPath that would disable the repos' own hooks.
 """
 
 import json
@@ -52,32 +56,155 @@ LOW = [
     ("chave Stripe de teste", re.compile(r"\b[rs]k_test_[0-9A-Za-z]{10,}")),
 ]
 
-COMMIT = re.compile(
-    r"(?:^|[;&|(]\s*|\s)git((?:\s+-[cC]\s+(?:\"[^\"]*\"|'[^']*'|\S+))*)\s+commit\b(.*)", re.S
-)
+LOOSE_COMMIT = re.compile(r"\bgit\b.*\bcommit\b", re.S)
+SEPARATORS = {";", "&", "&&", "|", "||", "(", ")", "\n", "<", ">", ">>", "<<", ";;", "|&", "&>"}
+GIT_OPTS_WITH_VALUE = {
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+}
+INDEX_CHANGERS = {
+    "add",
+    "stage",
+    "rm",
+    "mv",
+    "apply",
+    "restore",
+    "reset",
+    "checkout",
+    "stash",
+    "update-index",
+}
+COMMIT_LONG_WITH_VALUE = {
+    "--message",
+    "--file",
+    "--author",
+    "--date",
+    "--template",
+    "--reuse-message",
+    "--reedit-message",
+    "--fixup",
+    "--squash",
+    "--cleanup",
+    "--trailer",
+}
+COMMIT_LONG_WORKTREE = {"--all", "--include", "--only", "--pathspec-from-file"}
+DIFF_OPTS = [
+    "--unified=0",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--no-relative",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+]
+HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+MAX_UNTRACKED_BYTES = 2 * 1024 * 1024
+MAX_DEPTH = 3
 
 
-def parse_commit(command):
-    """(repo_dir_or_None, commit_all) for a command that runs `git commit`, else None."""
-    m = COMMIT.search(command)
-    if not m:
-        return None
-    repo = None
-    try:
-        opts = shlex.split(m.group(1), posix=True)
-    except ValueError:
-        opts = m.group(1).split()
-    for flag, value in zip(opts, opts[1:]):
-        if flag == "-C":
-            repo = value
-    rest = m.group(2).split("&&")[0].split(";")[0]
-    commit_all = bool(re.search(r"(^|\s)(--all\b|-[a-zA-Z]*a[a-zA-Z]*\b)", rest))
-    return repo, commit_all
+# ------------------------------------------------------------------ command parsing
 
 
-def git(repo, *args):
+def tokenize(command):
+    """Words and separators of a shell command; quotes kept together. ValueError if unbalanced."""
+    lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+def commit_mode(args):
+    """'worktree' if this commit can take content that is not staged yet, else 'staged'."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return "worktree" if args[i + 1 :] else "staged"
+        if tok.startswith("--"):
+            name = tok.split("=", 1)[0]
+            if name in COMMIT_LONG_WORKTREE:
+                return "worktree"
+            if name in COMMIT_LONG_WITH_VALUE and "=" not in tok:
+                i += 1
+        elif tok.startswith("-") and len(tok) > 1:
+            for j, ch in enumerate(tok[1:]):
+                if ch in "aio":
+                    return "worktree"
+                if ch in "mFcCt":  # the value is the rest of the cluster, or the next word
+                    i += 1 if j == len(tok) - 2 else 0
+                    break
+                if ch in "uS":  # optional value, always attached
+                    break
+        else:
+            return "worktree"  # a pathspec: `git commit file.py`
+        i += 1
+    return "staged"
+
+
+def find_commits(command, cwd, depth=0):
+    """[(cwd, forwarded_git_opts, mode)] for every `git commit` the command runs."""
+    found, index_touched = [], False
+    segment = []
+    for tok in tokenize(command) + ["\n"]:
+        if tok not in SEPARATORS:
+            segment.append(tok)
+            continue
+        words, segment = [w.strip("`") for w in segment], []
+        if not words:
+            continue
+        if words[0] in ("cd", "pushd"):
+            target = (
+                os.path.expandvars(os.path.expanduser(words[1]))
+                if len(words) > 1
+                else os.path.expanduser("~")
+            )
+            cwd = os.path.join(cwd, target)
+            continue
+        git_at = next(
+            (k for k, w in enumerate(words) if os.path.basename(w).lower() in ("git", "git.exe")),
+            None,
+        )
+        if git_at is None:
+            if depth < MAX_DEPTH:  # `bash -c "git commit ..."`
+                for w in words:
+                    if "commit" in w and re.search(r"\s", w):
+                        found += find_commits(w, cwd, depth + 1)
+            continue
+        k, fwd = git_at + 1, []
+        while k < len(words) and words[k].startswith("-"):
+            opt = words[k].split("=", 1)[0]
+            takes_value = words[k] in GIT_OPTS_WITH_VALUE
+            if opt in ("-C", "--git-dir", "--work-tree"):
+                value = (
+                    words[k + 1]
+                    if takes_value and k + 1 < len(words)
+                    else words[k].partition("=")[2]
+                )
+                fwd += [opt, os.path.expandvars(os.path.expanduser(value))]
+            k += 2 if takes_value else 1
+        sub = words[k] if k < len(words) else ""
+        if sub in INDEX_CHANGERS:
+            index_touched = True
+        elif sub == "commit":
+            mode = "worktree" if index_touched else commit_mode(words[k + 1 :])
+            found.append((cwd, tuple(fwd), mode))
+    return found
+
+
+# ------------------------------------------------------------------ git
+
+
+def git(cwd, fwd, *args, data=None):
     out = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "-C", repo, *args],
+        ["git", "-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-C", cwd, *fwd, *args],
+        input=data,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -86,47 +213,134 @@ def git(repo, *args):
     return out.stdout if out.returncode == 0 else None
 
 
+def unquote_path(raw):
+    if raw.startswith('"') and raw.endswith('"'):
+        raw = raw[1:-1].replace('\\"', '"').replace("\\t", "\t").replace("\\\\", "\\")
+    if raw == "/dev/null":
+        return None
+    return raw[2:] if raw.startswith("b/") else raw
+
+
 def added_lines(diff):
-    """(path, line_number, text) for every added line of a unified diff."""
-    path, line = None, 0
-    for raw in diff.splitlines():
-        if raw.startswith("+++ "):
-            path = raw[6:] if raw.startswith("+++ b/") else None
+    """(path, line_number, text) for every added line. Headers are read only between a
+    `diff --git` line and its first hunk; inside a hunk, lines are consumed by the hunk's
+    own counts, so an added line that looks like a header cannot change the path."""
+    path, line, old_left, new_left, in_header = None, 0, 0, 0, False
+    for raw in diff.split("\n"):
+        if old_left > 0 or new_left > 0:
+            if raw.startswith("+"):
+                if path:
+                    yield path, line, raw[1:]
+                line, new_left = line + 1, new_left - 1
+            elif raw.startswith("-"):
+                old_left -= 1
+            elif not raw.startswith("\\"):
+                line, old_left, new_left = line + 1, old_left - 1, new_left - 1
+            continue
+        if raw.startswith("diff --git "):
+            path, in_header = None, True
+        elif in_header and raw.startswith("+++ "):
+            path = unquote_path(raw[4:])
         elif raw.startswith("@@"):
-            m = re.search(r"\+(\d+)", raw)
-            line = int(m.group(1)) if m else 0
-        elif raw.startswith("+") and path:
-            yield path, line, raw[1:]
-            line += 1
-        elif not raw.startswith("-"):
-            line += 1
+            m = HUNK.match(raw)
+            if m:
+                old_left = int(m.group(1)) if m.group(1) is not None else 1
+                line = int(m.group(2))
+                new_left = int(m.group(3)) if m.group(3) is not None else 1
+                in_header = False
 
 
-def scan(repo, commit_all):
-    """(blocks, asks): lists of human-readable findings, values never included."""
+def untracked(cwd, fwd):
+    """Untracked, non-ignored files, relative to the repo root (porcelain paths always are)."""
+    status = git(cwd, fwd, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if status is None:
+        return None
+    names, skip = [], False
+    for entry in status.split("\0"):
+        if skip:
+            skip = False
+        elif entry.startswith("?? "):
+            names.append(entry[3:])
+        elif entry[:1] in ("R", "C"):
+            skip = True  # a rename's next entry is its old path
+    return names
+
+
+def file_lines(path):
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(MAX_UNTRACKED_BYTES)
+    except OSError:
+        return []
+    if b"\0" in data[:8192]:
+        return []
+    return data.decode("utf-8", errors="replace").splitlines()
+
+
+def changes(cwd, fwd, mode):
+    """(names, [(path, line, text)]) about to be committed, or None if git cannot tell."""
+    if mode == "staged":
+        names = git(
+            cwd, fwd, "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=d"
+        )
+        diff = git(cwd, fwd, "diff", "--cached", *DIFF_OPTS)
+        if names is None or diff is None:
+            return None
+        return [n for n in names.split("\0") if n], list(added_lines(diff))
     base = (
-        ["diff", "HEAD"]
-        if commit_all and git(repo, "rev-parse", "--verify", "-q", "HEAD")
-        else ["diff", "--cached"]
+        "HEAD"
+        if git(cwd, fwd, "rev-parse", "--verify", "-q", "HEAD")
+        else (git(cwd, fwd, "hash-object", "-t", "tree", "--stdin", data="") or "").strip()
     )
-    names = git(repo, *base, "--name-only", "--diff-filter=AM")
-    diff = git(repo, *base, "--unified=0", "--no-color", "--no-ext-diff")
-    if names is None or diff is None:
-        return [], []
+    names = git(cwd, fwd, "diff", base, "--name-only", "-z", "--no-renames", "--diff-filter=d")
+    diff = git(cwd, fwd, "diff", base, *DIFF_OPTS)
+    extra = untracked(cwd, fwd)
+    top = (git(cwd, fwd, "rev-parse", "--show-toplevel") or "").strip()
+    if not base or names is None or diff is None or extra is None or not top:
+        return None
+    lines = list(added_lines(diff))
+    for name in extra:
+        lines += [(name, n, text) for n, text in enumerate(file_lines(os.path.join(top, name)), 1)]
+    return [n for n in names.split("\0") if n] + extra, lines
+
+
+def scan(cwd, fwd, mode):
+    """(blocks, asks): human-readable findings; the matched values are never included."""
+    if git(cwd, fwd, "rev-parse", "--git-dir") is None:
+        return [], []  # not a repository: the commit itself will fail
+    found = changes(cwd, fwd, mode)
+    if found is None:
+        return [], ["não consegui ler o que vai ser commitado em %s" % cwd]
+    names, lines = found
     blocks = [
         "arquivo de segredo: %s" % n
-        for n in names.splitlines()
+        for n in names
         if SECRET_FILE.search(n) and not ENV_TEMPLATE.search(n)
     ]
     asks = []
-    for path, line, text in added_lines(diff):
-        for label, rx in HIGH:
-            if rx.search(text):
-                blocks.append("%s em %s:%d" % (label, path, line))
-        for label, rx in LOW:
-            if rx.search(text):
-                asks.append("%s em %s:%d" % (label, path, line))
+    for path, line, text in lines:
+        blocks += ["%s em %s:%d" % (label, path, line) for label, rx in HIGH if rx.search(text)]
+        asks += ["%s em %s:%d" % (label, path, line) for label, rx in LOW if rx.search(text)]
     return blocks, asks
+
+
+# ------------------------------------------------------------------ hook
+
+
+def ask(reasons):
+    print(
+        json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": "secret_guard: " + "; ".join(reasons),
+                }
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
 
 
 def main():
@@ -134,38 +348,51 @@ def main():
         payload = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         return 0
-    command = (
-        ((payload.get("tool_input") or {}).get("command") or "")
-        if isinstance(payload, dict)
-        else ""
-    )
-    parsed = parse_commit(command)
-    if not parsed:
+    if not isinstance(payload, dict):
+        return 0
+    command = (payload.get("tool_input") or {}).get("command") or ""
+    if not isinstance(command, str) or "commit" not in command:
         return 0
     cwd = payload.get("cwd") or os.getcwd()
-    repo = os.path.join(cwd, parsed[0]) if parsed[0] else cwd
-    blocks, asks = scan(repo, parsed[1])
+    try:
+        commits = find_commits(command, cwd)
+    except ValueError:
+        return (
+            ask(["não consegui interpretar o comando; confira o que vai ser commitado"])
+            if LOOSE_COMMIT.search(command)
+            else 0
+        )
+    blocks, asks, worktree = [], [], False
+    for repo, fwd, mode in dict.fromkeys(commits):
+        b, a = scan(repo, fwd, mode)
+        blocks, asks, worktree = (
+            blocks + b,
+            asks + a,
+            worktree or (mode == "worktree" and bool(b or a)),
+        )
+    note = (
+        (
+            " (o comando muda o índice antes do commit, então conferi também arquivos ainda não"
+            " adicionados)"
+        )
+        if worktree
+        else ""
+    )
     if blocks:
         sys.stderr.write(
-            "BLOQUEADO pelo secret_guard: o commit parece conter segredo. Tire do commit "
-            "(e do histórico), use variável de ambiente ou .env fora do git. Achados:\n- "
-            + "\n- ".join(blocks)
+            "BLOQUEADO pelo secret_guard: o commit parece conter segredo%s. Tire do commit "
+            "(e do histórico), use variável de ambiente ou .env ignorado pelo git. Achados:\n- "
+            % note
+            + "\n- ".join(dict.fromkeys(blocks))
             + "\n"
         )
         return 2
     if asks:
-        print(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "ask",
-                        "permissionDecisionReason": "secret_guard: possível segredo literal (confirme se é só dado de teste): "
-                        + "; ".join(asks),
-                    }
-                },
-                ensure_ascii=False,
-            )
+        return ask(
+            [
+                "possível segredo literal, confirme se é só dado de teste%s: %s"
+                % (note, "; ".join(dict.fromkeys(asks)))
+            ]
         )
     return 0
 
@@ -180,8 +407,5 @@ if __name__ == "__main__":
                 pass
     try:
         sys.exit(main())
-    except Exception as exc:  # fail open, visibly: a bug here must not block every commit
-        sys.stderr.write(
-            "secret_guard: erro interno, commit NÃO verificado (%s)\n" % exc.__class__.__name__
-        )
-        sys.exit(1)
+    except Exception as exc:  # never a silent allow: hand the decision to the user
+        sys.exit(ask(["erro interno (%s), commit NÃO verificado" % exc.__class__.__name__]))
