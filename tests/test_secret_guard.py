@@ -12,6 +12,7 @@ Run: python -m pytest tests/test_secret_guard.py
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -53,8 +54,8 @@ def stage(repo, name, content):
     git(repo, "add", name)
 
 
-def run_guard(payload, cwd=None):
-    raw = payload if isinstance(payload, str) else json.dumps(payload)
+def run_guard(payload, cwd=None, **env):
+    raw = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     return subprocess.run(
         [sys.executable, str(GUARD)],
         input=raw,
@@ -62,6 +63,7 @@ def run_guard(payload, cwd=None):
         text=True,
         encoding="utf-8",
         cwd=cwd,
+        env=dict(os.environ, **env),
     )
 
 
@@ -286,11 +288,14 @@ def test_an_abbreviated_long_option_is_read_like_git_reads_it(repo):
     assert out.returncode == 2
 
 
-@pytest.mark.parametrize("command", [
-    'GIT_INDEX_FILE=other.idx git commit -m "x"',
-    'export GIT_DIR=elsewhere; git commit -m "x"',
-    'C=commit; git $C -m "x"',
-])
+@pytest.mark.parametrize(
+    "command",
+    [
+        'GIT_INDEX_FILE=other.idx git commit -m "x"',
+        'export GIT_DIR=elsewhere; git commit -m "x"',
+        'C=commit; git $C -m "x"',
+    ],
+)
 def test_commands_the_guard_cannot_follow_ask_the_user(repo, command):
     out = run_guard(commit_payload(repo, command))
 
@@ -303,3 +308,131 @@ def test_quotes_inside_the_subcommand_do_not_hide_a_commit(repo):
     out = run_guard(commit_payload(repo, 'git com""mit -m "x"'))
 
     assert out.returncode == 2
+
+
+# ---------------------------------------------------------------- daily-use regressions
+
+
+def test_a_path_with_accents_is_read_as_utf8_whatever_the_locale(tmp_path):
+    r = tmp_path / "João Área"
+    r.mkdir()
+    git(r, "init", "-q")
+    stage(r, "certs/k.pem", "x\n")
+
+    out = run_guard(commit_payload(r), PYTHONUTF8="0", PYTHONIOENCODING="")
+
+    assert out.returncode == 2, out.stdout + out.stderr
+
+
+@pytest.mark.parametrize("suffix", ["2>&1", "2>/dev/null", "> out.txt"])
+def test_a_redirection_is_not_a_pathspec(repo, suffix):
+    (repo / ".env").write_text(
+        "X=1\n", encoding="utf-8"
+    )  # untracked: a plain commit does not take it
+
+    out = run_guard(commit_payload(repo, 'git commit -m "x" ' + suffix))
+
+    assert (out.returncode, out.stdout) == (0, ""), out.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh pr create --title t --body "run git add . && git commit"',
+        'echo "git commit -a"',
+        'grep -rn "git add -A && git commit" docs',
+    ],
+)
+def test_text_that_mentions_a_commit_is_not_a_commit(repo, command):
+    (repo / ".env").write_text("X=1\n", encoding="utf-8")
+
+    out = run_guard(commit_payload(repo, command))
+
+    assert (out.returncode, out.stdout) == (0, ""), out.stderr
+
+
+def test_a_heredoc_message_with_an_apostrophe_is_fine(repo):
+    stage(repo, "app.py", "print('ok')\n")
+
+    out = run_guard(
+        commit_payload(repo, "git commit -F - <<'EOF'\nfix: don't break the build\nEOF")
+    )
+
+    assert (out.returncode, out.stdout) == (0, ""), out.stderr
+
+
+def test_reading_the_aws_secret_from_the_environment_is_fine(repo):
+    stage(
+        repo,
+        "app.py",
+        "aws_secret_access_key = os.environ['AWS_SECRET_ACCESS_KEY']\n"
+        "client = boto3.client('s3', aws_secret_access_key=secret_key)\n",
+    )
+
+    out = run_guard(commit_payload(repo))
+
+    assert (out.returncode, out.stdout) == (0, ""), out.stderr
+
+
+def test_a_literal_aws_secret_still_blocks(repo):
+    stage(
+        repo,
+        "app.py",
+        "aws_secret_access_key = '%s'\n" % ("wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY"),
+    )
+
+    assert run_guard(commit_payload(repo)).returncode == 2
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"password": "hunter2hunter2"}',
+        "DATABASE_URL=postgres://app:" + "s3cr3tpw@db.local/app",
+    ],
+)
+def test_config_style_passwords_ask(repo, line):
+    stage(repo, "config.json", line + "\n")
+
+    out = run_guard(commit_payload(repo))
+
+    assert (out.returncode, decision(out)) == (0, "ask")
+
+
+@pytest.mark.parametrize("line", ['tokenizer = "gpt2-xl"', 'secret_name = "my-secret"'])
+def test_names_that_only_contain_a_keyword_do_not_ask(repo, line):
+    stage(repo, "app.py", line + "\n")
+
+    out = run_guard(commit_payload(repo))
+
+    assert (out.returncode, out.stdout) == (0, "")
+
+
+def test_a_utf16_file_is_scanned(repo):
+    (repo / "out.txt").write_bytes(("KEY=%s\n" % FAKE_AWS_KEY).encode("utf-16"))
+
+    out = run_guard(commit_payload(repo, 'git add -A && git commit -m "x"'))
+
+    assert out.returncode == 2
+
+
+def test_too_many_untracked_files_ask_instead_of_scanning_forever(repo):
+    for i in range(10):
+        (repo / ("f%d.txt" % i)).write_text("x\n", encoding="utf-8")
+
+    out = run_guard(
+        commit_payload(repo, 'git add -A && git commit -m "x"'), SECRET_GUARD_MAX_FILES="5"
+    )
+
+    assert (out.returncode, decision(out)) == (0, "ask")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Git Bash paths exist only on Windows")
+def test_a_git_bash_path_after_cd_is_understood(repo):
+    stage(repo, "app.py", "KEY = '%s'\n" % FAKE_AWS_KEY)
+    drive, rest = os.path.splitdrive(str(repo))
+    msys = "/" + drive[0].lower() + rest.replace("\\", "/")
+
+    out = run_guard(commit_payload(repo, 'cd "%s" && git commit -m "x"' % msys))
+
+    assert out.returncode == 2, out.stdout + out.stderr

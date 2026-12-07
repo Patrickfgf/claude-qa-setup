@@ -9,14 +9,16 @@ Hook contract (code.claude.com/docs/en/hooks):
 
 Two tiers, so a QA repo full of test fixtures stays usable:
   BLOCK  secret files (.env, *.pem, *.key, private keys) and high-confidence tokens
-         (AWS access key, private key header, GitHub/Slack/Stripe live/Anthropic tokens).
-  ASK    a hard-coded password/secret/token literal: often a test fixture, sometimes real.
+         (AWS keys, private key header, GitHub/Slack/Stripe live/Anthropic tokens).
+  ASK    a hard-coded password/secret/token literal or credentials in a URL: often a
+         test fixture, sometimes real.
 
 Threat model: an ACCIDENTAL commit of a secret by Claude or by the user through Claude's
 Bash tool. It is not a defense against someone evading it on purpose; still, every
 command it cannot follow (a dynamic subcommand, GIT_DIR/GIT_INDEX_FILE in the command,
-a directory that is not a repo after `cd`/`-C`, unbalanced quotes, a failing git, an
-internal error) falls back to "ask", never to a silent allow.
+a directory that is not a repo after `cd`/`-C`, unbalanced quotes, a git that fails or
+is too slow, a tree too big to scan, an internal error) falls back to "ask", never to a
+silent allow.
 
 The hook runs BEFORE the command. When the command can change what gets committed
 (`git add ... && git commit`, `commit -a`, `commit <paths>`, `--include`/`--only`), the
@@ -25,7 +27,8 @@ files: an over-approximation that may flag a file the commit would not take. Onl
 lines are scanned, so deleting a secret is never blocked. Findings name the file, line
 and kind, never the value.
 
-Not covered: git aliases (`git ci`) and commits made outside Claude's Bash tool.
+Not covered: git aliases (`git ci`), commits made outside Claude's Bash tool, file
+contents under vendor folders (node_modules, .venv...; their names are still checked).
 A git pre-commit hook would see the final index, but on Windows it needs per-repo
 installs or a global core.hooksPath that would disable the repos' own hooks.
 """
@@ -45,7 +48,12 @@ ENV_TEMPLATE = re.compile(r"(^|/)\.env\.(example|sample|template|dist)$", re.I)
 HIGH = [
     ("chave privada", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("AWS secret key", re.compile(r"(?i)aws_secret_access_key\s*[:=]\s*\S{8,}")),
+    (
+        "AWS secret key",
+        re.compile(
+            r"""(?i)aws_secret_access_key["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])"""
+        ),
+    ),
     ("token GitHub", re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})")),
     ("token Slack", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("chave Stripe live", re.compile(r"\b[rs]k_live_[0-9A-Za-z]{10,}")),
@@ -55,15 +63,23 @@ LOW = [
     (
         "senha/segredo literal",
         re.compile(
-            r"""(?i)\b(password|passwd|pwd|senha|secret|token|api[_-]?key)\w*\s*[:=]\s*["'][^"'\s$]{4,}["']"""
+            r"""(?i)(?<![A-Za-z0-9])(password|passwd|pwd|senha|secret|api[_-]?key|"""
+            r"""(?:access|auth|bearer|refresh|csrf)?[_-]?token)["']?\s*[:=]\s*["'][^"'\s$]{4,}["']"""
         ),
     ),
+    ("credencial em URL", re.compile(r"""(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@'"]+:[^/\s@'"]{3,}@""")),
     ("chave Stripe de teste", re.compile(r"\b[rs]k_test_[0-9A-Za-z]{10,}")),
 ]
 
 LOOSE_COMMIT = re.compile(r"\bgit\b.*\bcommit\b", re.S)
 GIT_ENV = re.compile(r"\bGIT_(DIR|INDEX_FILE|WORK_TREE|OBJECT_DIRECTORY|COMMON_DIR|NAMESPACE)\b")
-SEPARATORS = {";", "&", "&&", "|", "||", "(", ")", "\n", "<", ">", ">>", "<<", ";;", "|&", "&>"}
+HEREDOC = re.compile(
+    r"""(<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2)([^\n]*)\n(?:.*?\n)?[ \t]*\3[ \t]*(?=\n|$)""",
+    re.S,
+)
+PUNCTUATION = "();<>|&\n"
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh", "eval"}
+WRAPPERS = {"env", "sudo", "command", "exec", "nohup", "time", "xargs"}
 GIT_OPTS_WITH_VALUE = {
     "-C",
     "-c",
@@ -117,7 +133,22 @@ DIFF_OPTS = [
     "--dst-prefix=b/",
 ]
 HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-MAX_UNTRACKED_BYTES = 2 * 1024 * 1024
+VENDOR_DIRS = {
+    "node_modules",
+    ".venv",
+    "venv",
+    "site-packages",
+    "__pycache__",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+}
+MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_TOTAL_BYTES = 20 * 1024 * 1024
+MAX_UNTRACKED_FILES = int(os.environ.get("SECRET_GUARD_MAX_FILES") or 2000)
+GIT_TIMEOUT_S = (
+    10  # the hook itself gets 30 s; past that, Claude Code lets the command run unchecked
+)
 MAX_DEPTH = 3
 
 
@@ -125,13 +156,47 @@ MAX_DEPTH = 3
 
 
 def tokenize(command):
-    """Words and separators of a shell command; quotes removed but kept together.
+    """Words and operators of a shell command, quotes removed but kept together; heredoc
+    bodies dropped first (they are data, and an apostrophe in them is not a quote).
     ValueError if the quotes are unbalanced."""
-    lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
+    command = HEREDOC.sub(lambda m: m.group(1) + m.group(4), command)
+    lex = shlex.shlex(command, posix=True, punctuation_chars=PUNCTUATION)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
     return list(lex)
+
+
+def is_operator(tok):
+    return tok != "" and all(c in PUNCTUATION for c in tok)
+
+
+def is_redirect(tok):
+    return tok[0] in "<>" or tok in ("&>", "&>>")
+
+
+def command_word(words):
+    """Index of the word that names the command: skips VAR=value and wrappers like env, sudo."""
+    for k, w in enumerate(words):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w) or program(w) in WRAPPERS:
+            continue
+        return k
+    return None
+
+
+def program(word):
+    name = os.path.basename(word.replace("\\", "/")).lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def local_path(cwd, target):
+    """Resolve a cd/-C target the way the shell would; None when it cannot be known here."""
+    if target == "-" or "$" in target or "`" in target:
+        return None
+    target = os.path.expandvars(os.path.expanduser(target))
+    if os.name == "nt":  # Git Bash: /c/Users/x -> c:/Users/x
+        target = re.sub(r"^/([a-zA-Z])(?=/|$)", r"\1:", target)
+    return os.path.join(cwd, target)
 
 
 def long_option(tok, options):
@@ -176,64 +241,91 @@ class Walk:
         self.found, self.index_touched = [], False
 
     def run(self, command, cwd, moved=False, depth=0):
-        segment = []
+        segment, skip_next = [], False
         for tok in tokenize(command) + ["\n"]:
-            if tok not in SEPARATORS:
-                segment.append(tok)
+            if not is_operator(tok):
+                if skip_next:  # the target of a redirection, not an argument
+                    skip_next = False
+                else:
+                    segment.append(tok.strip("`"))
                 continue
-            words, segment = [w.strip("`") for w in segment], []
-            if not words:
+            if is_redirect(tok):
+                if segment and segment[-1].isdigit():
+                    segment.pop()  # the fd of `2>&1`, `2>/dev/null`
+                skip_next = True
                 continue
-            if words[0] in ("cd", "pushd"):
-                target = words[1] if len(words) > 1 else "~"
-                cwd, moved = os.path.join(cwd, os.path.expandvars(os.path.expanduser(target))), True
-            elif not self.git_segment(words, cwd, moved) and depth < MAX_DEPTH:
-                for w in words:  # `bash -c "git add x && git commit"`
-                    if re.search(r"\s", w):
-                        self.run(w, cwd, moved, depth + 1)
+            skip_next = False
+            if segment:
+                cwd, moved = self.segment(segment, cwd, moved, depth)
+            segment = []
 
-    def git_segment(self, words, cwd, moved):
-        """Handle a segment that runs git; False if it does not."""
-        git_at = next(
-            (k for k, w in enumerate(words) if os.path.basename(w).lower() in ("git", "git.exe")),
-            None,
-        )
-        if git_at is None:
-            return False
-        k, fwd = git_at + 1, []
-        while k < len(words) and words[k].startswith("-"):
-            opt, takes_value = words[k].split("=", 1)[0], words[k] in GIT_OPTS_WITH_VALUE
+    def segment(self, words, cwd, moved, depth):
+        """Handle one simple command; returns the (cwd, moved) for the next one."""
+        head = command_word(words)
+        if head is None:
+            return cwd, moved
+        name = program(words[head])
+        if name in ("cd", "pushd"):
+            target = local_path(cwd, words[head + 1] if len(words) > head + 1 else "~")
+            return (target or cwd), True
+        if name == "git":
+            self.git(words[head + 1 :], cwd, moved)
+        elif name in SHELLS and depth < MAX_DEPTH:  # `bash -c "git add x && git commit"`
+            for w in words[head + 1 :]:
+                if re.search(r"\s", w):
+                    self.run(w, cwd, moved, depth + 1)
+        return cwd, moved
+
+    def git(self, args, cwd, moved):
+        k, fwd = 0, []
+        while k < len(args) and args[k].startswith("-"):
+            opt, takes_value = args[k].split("=", 1)[0], args[k] in GIT_OPTS_WITH_VALUE
             if opt in ("-C", "--git-dir", "--work-tree"):
                 value = (
-                    words[k + 1]
-                    if takes_value and k + 1 < len(words)
-                    else words[k].partition("=")[2]
+                    args[k + 1] if takes_value and k + 1 < len(args) else args[k].partition("=")[2]
                 )
-                fwd += [opt, os.path.expandvars(os.path.expanduser(value))]
+                resolved = local_path(cwd, value)
+                if resolved is None:
+                    self.found.append((cwd, (), "ask:caminho do git montado em variável", True))
+                    return
+                fwd += [opt, resolved]
             k += 2 if takes_value else 1
-        sub = words[k] if k < len(words) else ""
+        sub = args[k] if k < len(args) else ""
         if "$" in sub:
             self.found.append((cwd, tuple(fwd), "ask:subcomando do git montado em variável", moved))
         elif sub in INDEX_CHANGERS:
             self.index_touched = True
         elif sub == "commit":
-            mode = "worktree" if self.index_touched else commit_mode(words[k + 1 :])
+            mode = "worktree" if self.index_touched else commit_mode(args[k + 1 :])
             self.found.append((cwd, tuple(fwd), mode, moved or bool(fwd)))
-        return True
 
 
 # ------------------------------------------------------------------ git
 
 
 def git(cwd, fwd, *args, data=None):
-    out = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-C", cwd, *fwd, *args],
-        input=data,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        out = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "-c",
+                "diff.noprefix=false",
+                "-C",
+                cwd,
+                *fwd,
+                *args,
+            ],
+            input=data,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     return out.stdout if out.returncode == 0 else None
 
 
@@ -293,16 +385,33 @@ def untracked(cwd, fwd):
 def file_lines(path):
     try:
         with open(path, "rb") as fh:
-            data = fh.read(MAX_UNTRACKED_BYTES)
+            data = fh.read(MAX_FILE_BYTES)
     except OSError:
-        return []
+        return [], 0
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):  # UTF-16, e.g. a PowerShell 5 `>` redirect
+        return data.decode("utf-16", errors="replace").splitlines(), len(data)
     if b"\0" in data[:8192]:
-        return []
-    return data.decode("utf-8", errors="replace").splitlines()
+        return [], len(data)
+    return data.decode("utf-8", errors="replace").splitlines(), len(data)
+
+
+def untracked_lines(top, names):
+    """(lines, problem) for the untracked files' contents, within the scan budget."""
+    readable = [n for n in names if not VENDOR_DIRS.intersection(n.split("/")[:-1])]
+    if len(readable) > MAX_UNTRACKED_FILES:
+        return [], "%d arquivos não rastreados, mais do que dá para varrer a tempo" % len(readable)
+    lines, total = [], 0
+    for name in readable:
+        content, size = file_lines(os.path.join(top, name))
+        total += size
+        if total > MAX_TOTAL_BYTES:
+            return lines, "arquivos não rastreados grandes demais para varrer a tempo"
+        lines += [(name, n, text) for n, text in enumerate(content, 1)]
+    return lines, None
 
 
 def changes(cwd, fwd, mode):
-    """(names, [(path, line, text)]) about to be committed, or None if git cannot tell."""
+    """(names, [(path, line, text)], problem) about to be committed, or None if git cannot tell."""
     if mode == "staged":
         names = git(
             cwd, fwd, "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=d"
@@ -310,7 +419,7 @@ def changes(cwd, fwd, mode):
         diff = git(cwd, fwd, "diff", "--cached", *DIFF_OPTS)
         if names is None or diff is None:
             return None
-        return [n for n in names.split("\0") if n], list(added_lines(diff))
+        return [n for n in names.split("\0") if n], list(added_lines(diff)), None
     base = (
         "HEAD"
         if git(cwd, fwd, "rev-parse", "--verify", "-q", "HEAD")
@@ -322,10 +431,8 @@ def changes(cwd, fwd, mode):
     top = (git(cwd, fwd, "rev-parse", "--show-toplevel") or "").strip()
     if not base or names is None or diff is None or extra is None or not top:
         return None
-    lines = list(added_lines(diff))
-    for name in extra:
-        lines += [(name, n, text) for n, text in enumerate(file_lines(os.path.join(top, name)), 1)]
-    return [n for n in names.split("\0") if n] + extra, lines
+    lines, problem = untracked_lines(top, extra)
+    return [n for n in names.split("\0") if n] + extra, list(added_lines(diff)) + lines, problem
 
 
 def scan(cwd, fwd, mode, moved):
@@ -335,17 +442,18 @@ def scan(cwd, fwd, mode, moved):
     if git(cwd, fwd, "rev-parse", "--git-dir") is None:
         # The session's own directory is not a repo: the commit fails by itself. A directory
         # the command moved to may simply not exist yet, so the guard cannot vouch for it.
-        return [], (["não achei o repositório em %s" % cwd] if moved else [])
+        unsure = moved or not os.path.isdir(cwd)
+        return [], (["não achei o repositório em %s" % cwd] if unsure else [])
     found = changes(cwd, fwd, mode)
     if found is None:
-        return [], ["não consegui ler o que vai ser commitado em %s" % cwd]
-    names, lines = found
+        return [], ["não consegui ler (a tempo) o que vai ser commitado em %s" % cwd]
+    names, lines, problem = found
     blocks = [
         "arquivo de segredo: %s" % n
         for n in names
         if SECRET_FILE.search(n) and not ENV_TEMPLATE.search(n)
     ]
-    asks = []
+    asks = [problem] if problem else []
     for path, line, text in lines:
         blocks += ["%s em %s:%d" % (label, path, line) for label, rx in HIGH if rx.search(text)]
         asks += ["%s em %s:%d" % (label, path, line) for label, rx in LOW if rx.search(text)]
@@ -372,8 +480,8 @@ def ask(reasons):
 
 
 def main():
-    try:
-        payload = json.loads(sys.stdin.read() or "{}")
+    try:  # Claude Code sends UTF-8 whatever the console code page is
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8", errors="replace") or "{}")
     except ValueError:
         return 0
     if not isinstance(payload, dict):
