@@ -59,27 +59,38 @@ HIGH = [
     ("chave Stripe live", re.compile(r"\b[rs]k_live_[0-9A-Za-z]{10,}")),
     ("chave Anthropic", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
 ]
+# A secret-looking name: a keyword at a word start or camelCase hump, plus any suffix
+# (PASSWORD_PROD, secretKey) unless a part of it says the value is not the secret itself
+# (secret_name, token_url, tokenizer). Only the first part may lack a separator, so the
+# suffix splits one way and the regex cannot backtrack exponentially.
+BENIGN_PART = (
+    r"(?i:names?|ids?|types?|files?|paths?|dirs?|env|refs?|arn|len|length|count|urls?|uris?"
+    r"|endpoints?|izers?|ize[ds]?|ization|manager|headers?|fields?|labels?|policy|hints?"
+    r"|prompts?|regex|pattern|template|placeholder|ttl|expiry|expires|hash|version)"
+)
+NAME_PART = r"(?!%s(?![A-Za-z0-9]))[A-Za-z0-9]+" % BENIGN_PART
+SECRET_NAME = (
+    r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))"
+    r"(?i:password|passwd|pwd|senha|secret|api[_-]?key|token)"
+    r"(?:[_-]?%s)?(?:[_-]%s)*" % (NAME_PART, NAME_PART)
+)
 LOW = [
-    (
-        "senha/segredo literal",
-        re.compile(
-            r"""(?i)(?<![A-Za-z0-9])(password|passwd|pwd|senha|secret|api[_-]?key|"""
-            r"""(?:access|auth|bearer|refresh|csrf)?[_-]?token)["']?\s*[:=]\s*["'][^"'\s$]{4,}["']"""
-        ),
-    ),
+    ("senha/segredo literal", re.compile(SECRET_NAME + r"""["']?\s*[:=]\s*["'][^"'\s$]{4,}["']""")),
     ("credencial em URL", re.compile(r"""(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@'"]+:[^/\s@'"]{3,}@""")),
     ("chave Stripe de teste", re.compile(r"\b[rs]k_test_[0-9A-Za-z]{10,}")),
 ]
 
 LOOSE_COMMIT = re.compile(r"\bgit\b.*\bcommit\b", re.S)
 GIT_ENV = re.compile(r"\bGIT_(DIR|INDEX_FILE|WORK_TREE|OBJECT_DIRECTORY|COMMON_DIR|NAMESPACE)\b")
+# group 1: `<<'EOF'`, 4: the rest of that line, 5: the body. `<<<` is a here-string, not this.
 HEREDOC = re.compile(
-    r"""(<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2)([^\n]*)\n(?:.*?\n)?[ \t]*\3[ \t]*(?=\n|$)""",
+    r"""(?<!<)(<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2)([^\n]*)\n(.*?\n)?[ \t]*\3[ \t]*(?=\n|$)""",
     re.S,
 )
 PUNCTUATION = "();<>|&\n"
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh", "eval"}
 WRAPPERS = {"env", "sudo", "command", "exec", "nohup", "time", "xargs"}
+RESERVED = {"if", "then", "elif", "else", "fi", "do", "done", "while", "until", "!", "{", "}"}
 GIT_OPTS_WITH_VALUE = {
     "-C",
     "-c",
@@ -155,11 +166,22 @@ MAX_DEPTH = 3
 # ------------------------------------------------------------------ command parsing
 
 
+def split_heredocs(command):
+    """(command without heredoc bodies, [bodies in order]). A body is data for most
+    commands (a commit message, a file), and an apostrophe in it is not a quote; it is
+    a script only when a shell reads it, which Walk.run decides."""
+    bodies = []
+
+    def cut(m):
+        bodies.append(m.group(5) or "")
+        return m.group(1) + m.group(4)
+
+    return HEREDOC.sub(cut, command), bodies
+
+
 def tokenize(command):
-    """Words and operators of a shell command, quotes removed but kept together; heredoc
-    bodies dropped first (they are data, and an apostrophe in them is not a quote).
+    """Words and operators of a shell command, quotes removed but kept together.
     ValueError if the quotes are unbalanced."""
-    command = HEREDOC.sub(lambda m: m.group(1) + m.group(4), command)
     lex = shlex.shlex(command, posix=True, punctuation_chars=PUNCTUATION)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
@@ -176,9 +198,10 @@ def is_redirect(tok):
 
 
 def command_word(words):
-    """Index of the word that names the command: skips VAR=value and wrappers like env, sudo."""
+    """Index of the word that names the command: skips VAR=value, wrappers like env, sudo
+    and shell keywords (`then git commit`)."""
     for k, w in enumerate(words):
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w) or program(w) in WRAPPERS:
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w) or program(w) in WRAPPERS or w in RESERVED:
             continue
         return k
     return None
@@ -190,12 +213,15 @@ def program(word):
 
 
 def local_path(cwd, target):
-    """Resolve a cd/-C target the way the shell would; None when it cannot be known here."""
+    """Resolve a cd/-C target the way the shell would; None when it cannot be known here
+    (a variable, `cd -`, or a relative path after such a directory)."""
     if target == "-" or "$" in target or "`" in target:
         return None
     target = os.path.expandvars(os.path.expanduser(target))
     if os.name == "nt":  # Git Bash: /c/Users/x -> c:/Users/x
         target = re.sub(r"^/([a-zA-Z])(?=/|$)", r"\1:", target)
+    if cwd is None:
+        return target if os.path.isabs(target) else None
     return os.path.join(cwd, target)
 
 
@@ -241,42 +267,58 @@ class Walk:
         self.found, self.index_touched = [], False
 
     def run(self, command, cwd, moved=False, depth=0):
-        segment, skip_next = [], False
+        """cwd None means the command moved to a directory the guard cannot resolve."""
+        command, bodies = split_heredocs(command)
+        segment, stdin, piped, pending, heredocs = [], [], [], None, 0
         for tok in tokenize(command) + ["\n"]:
             if not is_operator(tok):
-                if skip_next:  # the target of a redirection, not an argument
-                    skip_next = False
-                else:
+                if pending == "herestring":  # `bash <<< "git commit -a"`: input, not an argument
+                    stdin.append(tok)
+                elif pending is None:
                     segment.append(tok.strip("`"))
+                pending = None  # else: the target of a redirection, not an argument
                 continue
             if is_redirect(tok):
                 if segment and segment[-1].isdigit():
                     segment.pop()  # the fd of `2>&1`, `2>/dev/null`
-                skip_next = True
+                if tok == "<<":
+                    stdin += bodies[heredocs : heredocs + 1]
+                    heredocs += 1
+                pending = "herestring" if tok == "<<<" else "target"
                 continue
-            skip_next = False
+            pending = None
             if segment:
-                cwd, moved = self.segment(segment, cwd, moved, depth)
-            segment = []
+                cwd, moved = self.segment(segment, cwd, moved, depth, piped + stdin)
+            piped = piped + stdin if tok in ("|", "|&") else []  # `cat <<EOF | bash`
+            segment, stdin = [], []
 
-    def segment(self, words, cwd, moved, depth):
-        """Handle one simple command; returns the (cwd, moved) for the next one."""
+    def segment(self, words, cwd, moved, depth, stdin=()):
+        """Handle one simple command whose standard input may carry scripts (heredocs,
+        here-strings); returns the (cwd, moved) for the next one."""
         head = command_word(words)
         if head is None:
             return cwd, moved
         name = program(words[head])
-        if name in ("cd", "pushd"):
-            target = local_path(cwd, words[head + 1] if len(words) > head + 1 else "~")
-            return (target or cwd), True
-        if name == "git":
-            self.git(words[head + 1 :], cwd, moved)
-        elif name in SHELLS and depth < MAX_DEPTH:  # `bash -c "git add x && git commit"`
-            for w in words[head + 1 :]:
-                if re.search(r"\s", w):
-                    self.run(w, cwd, moved, depth + 1)
+        if name in ("cd", "pushd", "popd"):
+            target = words[head + 1] if len(words) > head + 1 and name != "popd" else "~"
+            return (None if name == "popd" else local_path(cwd, target)), True
+        if (
+            name in SHELLS and depth < MAX_DEPTH
+        ):  # `bash -c "git add x && git commit"`, `bash <<EOF`
+            for script in [w for w in words[head + 1 :] if re.search(r"\s", w)] + list(stdin):
+                self.run(script, cwd, moved, depth + 1)
+        # git right at the command word, or after a wrapper's options (`env -i git commit`)
+        at = next((k for k in range(head, len(words)) if program(words[k]) == "git"), None)
+        if at is not None:
+            self.git(words[at + 1 :], cwd, moved)
         return cwd, moved
 
     def git(self, args, cwd, moved):
+        if cwd is None:
+            self.found.append(
+                (None, (), "ask:o comando muda para uma pasta que o guard não resolve", True)
+            )
+            return
         k, fwd = 0, []
         while k < len(args) and args[k].startswith("-"):
             opt, takes_value = args[k].split("=", 1)[0], args[k] in GIT_OPTS_WITH_VALUE

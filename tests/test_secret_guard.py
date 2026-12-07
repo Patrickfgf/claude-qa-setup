@@ -436,3 +436,69 @@ def test_a_git_bash_path_after_cd_is_understood(repo):
     out = run_guard(commit_payload(repo, 'cd "%s" && git commit -m "x"' % msys))
 
     assert out.returncode == 2, out.stdout + out.stderr
+
+
+# ---------------------------------------------------------------- review round 4
+
+@pytest.mark.parametrize("command", [
+    'if true; then git commit -m "x"; fi',
+    '{ git commit -m "x"; }',
+    '! git commit -m "x"',
+    'env -i git commit -m "x"',
+    'time -p git commit -m "x"',
+])
+def test_a_commit_behind_a_keyword_or_wrapper_option_is_seen(repo, command):
+    stage(repo, "app.py", "KEY = '%s'\n" % FAKE_AWS_KEY)
+
+    assert run_guard(commit_payload(repo, command)).returncode == 2
+
+
+@pytest.mark.parametrize("command", [
+    "bash <<'EOF'\ngit add -A && git commit -m x\nEOF",
+    "cat <<'EOF' | bash\ngit add -A && git commit -m x\nEOF",
+    'bash <<< "git add -A && git commit -m x"',
+])
+def test_a_script_fed_to_a_shell_on_stdin_is_checked(repo, command):
+    (repo / "app.py").write_text("KEY = '%s'\n" % FAKE_AWS_KEY, encoding="utf-8")
+
+    assert run_guard(commit_payload(repo, command)).returncode == 2
+
+
+def test_a_heredoc_that_is_only_text_is_still_ignored(repo):
+    (repo / "app.py").write_text("KEY = '%s'\n" % FAKE_AWS_KEY, encoding="utf-8")  # untracked, not staged
+
+    out = run_guard(commit_payload(repo, "cat > notes.md <<'EOF'\nthen run git add -A && git commit\nEOF"))
+
+    assert (out.returncode, out.stdout) == (0, ""), out.stderr
+
+
+@pytest.mark.parametrize("command", ['cd "$REPO" && git commit -m "x"', 'cd - && git commit -m "x"',
+                                     'popd && git commit -m "x"'])
+def test_cd_to_a_directory_the_guard_cannot_know_asks(repo, command):
+    out = run_guard(commit_payload(repo, command))
+
+    assert (out.returncode, decision(out)) == (0, "ask")
+
+
+@pytest.mark.parametrize("line", [
+    'PASSWORD_PROD = "hunter2hunter2"',
+    'secretKey: "abcd1234abcd"',
+    'accessToken = "abcd1234abcd"',
+    'client_secret_value = "abcd1234abcd"',
+])
+def test_secret_names_with_a_suffix_still_ask(repo, line):
+    stage(repo, "app.py", line + "\n")
+
+    out = run_guard(commit_payload(repo))
+
+    assert (out.returncode, decision(out)) == (0, "ask")
+
+
+@pytest.mark.parametrize("line", ['token_url = "https://auth.local/token"', 'password_file = "/run/pw.txt"',
+                                  'tokenizers = "gpt2-xl"'])
+def test_secret_names_with_a_benign_suffix_do_not_ask(repo, line):
+    stage(repo, "app.py", line + "\n")
+
+    out = run_guard(commit_payload(repo))
+
+    assert (out.returncode, out.stdout) == (0, "")
