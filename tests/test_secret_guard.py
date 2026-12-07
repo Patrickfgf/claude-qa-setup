@@ -485,6 +485,8 @@ def test_cd_to_a_directory_the_guard_cannot_know_asks(repo, command):
     'secretKey: "abcd1234abcd"',
     'accessToken = "abcd1234abcd"',
     'client_secret_value = "abcd1234abcd"',
+    'authtoken = "abcd1234abcd"',
+    'ACCESSTOKEN = "abcd1234abcd"',
 ])
 def test_secret_names_with_a_suffix_still_ask(repo, line):
     stage(repo, "app.py", line + "\n")
@@ -502,3 +504,12 @@ def test_secret_names_with_a_benign_suffix_do_not_ask(repo, line):
     out = run_guard(commit_payload(repo))
 
     assert (out.returncode, out.stdout) == (0, "")
+
+
+def test_a_scan_past_its_time_budget_asks(repo):
+    stage(repo, "app.py", "x = 1\n")
+
+    out = run_guard(commit_payload(repo), SECRET_GUARD_BUDGET_S="0")
+
+    assert (out.returncode, decision(out)) == (0, "ask")
+    assert "passou de 0 s" in out.stdout

@@ -39,6 +39,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 SECRET_FILE = re.compile(
     r"(^|/)(\.env(\.[^/]+)?|[^/]+\.(pem|key|pfx|p12)|id_rsa|id_ed25519|id_ecdsa)$", re.I
@@ -61,18 +62,19 @@ HIGH = [
 ]
 # A secret-looking name: a keyword at a word start or camelCase hump, plus any suffix
 # (PASSWORD_PROD, secretKey) unless a part of it says the value is not the secret itself
-# (secret_name, token_url, tokenizer). Only the first part may lack a separator, so the
-# suffix splits one way and the regex cannot backtrack exponentially.
+# (secret_name, token_url, tokenizer). The suffix is BOUNDED (at most 5 parts of 32
+# characters): each start then costs O(1), so a line like "password_password_..." stays
+# linear instead of running past the hook timeout, which would let the command through.
 BENIGN_PART = (
     r"(?i:names?|ids?|types?|files?|paths?|dirs?|env|refs?|arn|len|length|count|urls?|uris?"
     r"|endpoints?|izers?|ize[ds]?|ization|manager|headers?|fields?|labels?|policy|hints?"
     r"|prompts?|regex|pattern|template|placeholder|ttl|expiry|expires|hash|version)"
 )
-NAME_PART = r"(?!%s(?![A-Za-z0-9]))[A-Za-z0-9]+" % BENIGN_PART
+NAME_PART = r"(?!%s(?![A-Za-z0-9]))[A-Za-z0-9]{1,32}" % BENIGN_PART
 SECRET_NAME = (
     r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))"
-    r"(?i:password|passwd|pwd|senha|secret|api[_-]?key|token)"
-    r"(?:[_-]?%s)?(?:[_-]%s)*" % (NAME_PART, NAME_PART)
+    r"(?i:password|passwd|pwd|senha|secret|api[_-]?key|(?:access|auth|bearer|refresh|csrf|id)?[_-]?token)"
+    r"(?:[_-]?%s)?(?:[_-]%s){0,4}" % (NAME_PART, NAME_PART)
 )
 LOW = [
     ("senha/segredo literal", re.compile(SECRET_NAME + r"""["']?\s*[:=]\s*["'][^"'\s$]{4,}["']""")),
@@ -160,6 +162,8 @@ MAX_UNTRACKED_FILES = int(os.environ.get("SECRET_GUARD_MAX_FILES") or 2000)
 GIT_TIMEOUT_S = (
     10  # the hook itself gets 30 s; past that, Claude Code lets the command run unchecked
 )
+SCAN_BUDGET_S = int(os.environ.get("SECRET_GUARD_BUDGET_S") or 20)
+DEADLINE = time.monotonic() + SCAN_BUDGET_S
 MAX_DEPTH = 3
 
 
@@ -497,6 +501,9 @@ def scan(cwd, fwd, mode, moved):
     ]
     asks = [problem] if problem else []
     for path, line, text in lines:
+        if time.monotonic() > DEADLINE:  # past it, Claude Code would run the command unchecked
+            asks.append("a varredura passou de %d s e parou em %s:%d" % (SCAN_BUDGET_S, path, line))
+            break
         blocks += ["%s em %s:%d" % (label, path, line) for label, rx in HIGH if rx.search(text)]
         asks += ["%s em %s:%d" % (label, path, line) for label, rx in LOW if rx.search(text)]
     return blocks, asks
