@@ -24,14 +24,15 @@ BRIDGE_V4 = ROOT / "tests" / "fixtures" / "memory_bridge_v4.py"
 
 # Same rules as ~/obsidian-brain/.gitattributes (the lines that matter for merging).
 GITATTRIBUTES = (
-    "* text=auto eol=lf\n"
-    "logs/*/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*.md merge=union\n"
+    "* text=auto eol=lf\nlogs/*/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*.md merge=union\n"
 )
 TODAY = "2026-09-25"
 
 
 def git(cwd, *args, check=True):
-    p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8")
+    p = subprocess.run(
+        ["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8"
+    )
     if check and p.returncode != 0:
         raise AssertionError("git %s failed: %s" % (" ".join(args), p.stdout + p.stderr))
     return p.stdout.strip()
@@ -51,7 +52,9 @@ def world(tmp_path):
     seed = clone(remote, tmp_path / "seed", "SEED")
     (seed / ".gitattributes").write_text(GITATTRIBUTES, encoding="utf-8")
     (seed / "logs" / "p").mkdir(parents=True)
-    (seed / "logs" / "p" / "_open-todos.md").write_text("# TODOs\n\n- [ ] A\n- [ ] B\n", encoding="utf-8")
+    (seed / "logs" / "p" / "_open-todos.md").write_text(
+        "# TODOs\n\n- [ ] A\n- [ ] B\n", encoding="utf-8"
+    )
     (seed / "claude-memory").mkdir()
     (seed / "claude-memory" / ".keep").write_text("", encoding="utf-8")
     git(seed, "add", "-A")
@@ -64,17 +67,31 @@ def world(tmp_path):
 
 def sync(vault, *args, host=None, **env):
     # CLAUDE_DIR: brain_sync exports Claude's memory on every sync; never read the real ~/.claude.
-    e = dict(os.environ, BRAIN_DIR=str(vault), BRIDGE_HOST=host or vault.name.upper(),
-             CLAUDE_DIR=str(vault.parent / ("claude-" + vault.name)),
-             BRAIN_SYNC_LOCK_WAIT="1", BRAIN_SYNC_TIMEOUT="20", BRAIN_SYNC_LOG=str(vault.parent / "bg.log"))
+    e = dict(
+        os.environ,
+        BRAIN_DIR=str(vault),
+        BRIDGE_HOST=host or vault.name.upper(),
+        CLAUDE_DIR=str(vault.parent / ("claude-" + vault.name)),
+        BRAIN_SYNC_LOCK_WAIT="1",
+        BRAIN_SYNC_TIMEOUT="20",
+        BRAIN_SYNC_LOG=str(vault.parent / "bg.log"),
+    )
     e.update(env)
-    p = subprocess.run([sys.executable, str(SYNC), "sync", *args], env=e, capture_output=True, text=True, encoding="utf-8")
+    p = subprocess.run(
+        [sys.executable, str(SYNC), "sync", *args],
+        env=e,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     assert p.returncode == 0, "brain_sync must never fail its caller"
     return p.stdout
 
 
 def clean(vault):
-    return git(vault, "status", "--porcelain") == "" and not (vault / ".git" / "rebase-merge").exists()
+    return (
+        git(vault, "status", "--porcelain") == "" and not (vault / ".git" / "rebase-merge").exists()
+    )
 
 
 def write(vault, rel, text, append=False):
@@ -90,6 +107,7 @@ def last_outcome(vault):
 
 # ------------------------------------------------------------------ incidents replayed
 
+
 def test_control_legacy_resume_fails_on_this_morning_scenario(world):
     """The old /resume (pull --rebase --autostash) against an untracked auto-log that the
     other PC also created and pushed: git refuses the pull. This is the 2026-09-25 failure."""
@@ -97,8 +115,12 @@ def test_control_legacy_resume_fails_on_this_morning_scenario(world):
     assert "publicado" in sync(world.b)
     write(world.a, "logs/p/%s.md" % TODAY, "## Sessao encerrada (auto-log 10:15)\n")
 
-    p = subprocess.run(["git", "-C", str(world.a), "pull", "--rebase", "--autostash", "-q", "origin", "main"],
-                       capture_output=True, text=True, encoding="utf-8")
+    p = subprocess.run(
+        ["git", "-C", str(world.a), "pull", "--rebase", "--autostash", "-q", "origin", "main"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
 
     assert p.returncode != 0 and "untracked working tree files would be overwritten" in p.stderr
 
@@ -167,10 +189,14 @@ def run_bridges(world, plan, rounds=3):
     for round_ in range(rounds):
         for host, vault, bridge in plan:
             claude = make_claude(world, host)
-            (claude / "projects" / ("-slug-" + host) / "memory" / "m.md").write_text("round %d\n" % round_)
+            (claude / "projects" / ("-slug-" + host) / "memory" / "m.md").write_text(
+                "round %d\n" % round_
+            )
             env = dict(os.environ, CLAUDE_DIR=str(claude), BRAIN_DIR=str(vault), BRIDGE_HOST=host)
             for cmd in (["import", "--legacy"], ["export"]):  # v4 ignores the extra argument
-                subprocess.run([sys.executable, str(bridge), *cmd], env=env, check=True, capture_output=True)
+                subprocess.run(
+                    [sys.executable, str(bridge), *cmd], env=env, check=True, capture_output=True
+                )
             outs.append(sync(vault, host=host))
         time.sleep(1.1)  # v4 stamps whole seconds: make every v4 run rewrite its timestamps
     return outs
@@ -182,7 +208,10 @@ def test_two_pcs_running_the_v5_bridge_and_sync_never_conflict(world):
 
     assert all("publicado" in o for o in outs), outs
     assert not (world.a / "claude-memory" / "manifest.json").exists()
-    assert sorted(p.name for p in (world.a / "claude-memory" / "_hosts").iterdir()) == ["MAC.json", "WINPC.json"]
+    assert sorted(p.name for p in (world.a / "claude-memory" / "_hosts").iterdir()) == [
+        "MAC.json",
+        "WINPC.json",
+    ]
 
 
 def test_control_two_v4_pcs_do_conflict_on_the_manifest(world):
@@ -202,19 +231,24 @@ def test_a_v4_pc_still_writing_the_legacy_manifest_does_not_conflict_with_a_v5_p
 
 # ------------------------------------------------------------------ failure modes
 
+
 def test_offline_keeps_the_local_commit_and_exits_zero(world):
     git(world.a, "remote", "set-url", "origin", str(world.tmp / "nowhere.git"))
     write(world.a, "notes/n.md", "nota\n")
 
     out = sync(world.a)
 
-    assert "offline" in out and "fatal:" in out, "the message must name the git error, not its trailing advice"
+    assert "offline" in out and "fatal:" in out, (
+        "the message must name the git error, not its trailing advice"
+    )
     assert clean(world.a) and "chore(vault)" in git(world.a, "log", "-1", "--format=%s")
     assert last_outcome(world.a)["outcome"] == "offline"
 
 
 def test_a_held_lock_skips_without_touching_anything(world):
-    (world.a / ".git" / "brain-sync.lock").write_text("%d now\n" % os.getpid(), encoding="utf-8")  # alive
+    (world.a / ".git" / "brain-sync.lock").write_text(
+        "%d now\n" % os.getpid(), encoding="utf-8"
+    )  # alive
     write(world.a, "notes/n.md", "nota\n")
 
     out = sync(world.a)
@@ -275,7 +309,12 @@ def test_a_failed_background_run_is_reported_by_the_next_foreground_run(world):
 
 def test_sync_bg_detaches_and_publishes(world):
     write(world.a, "logs/p/%s.md" % TODAY, "## auto-log\n")
-    env = dict(os.environ, BRAIN_DIR=str(world.a), BRIDGE_HOST="MAC", BRAIN_SYNC_LOG=str(world.tmp / "bg.log"))
+    env = dict(
+        os.environ,
+        BRAIN_DIR=str(world.a),
+        BRIDGE_HOST="MAC",
+        BRAIN_SYNC_LOG=str(world.tmp / "bg.log"),
+    )
 
     started = time.time()
     subprocess.run([sys.executable, str(SYNC), "sync-bg", "--project", "p"], env=env, check=True)
@@ -290,7 +329,10 @@ def test_sync_bg_detaches_and_publishes(world):
     assert returned_after < 2, "the hook must not wait for the network"
     assert last_outcome(world.a)["outcome"] == "ok"
     # log(p) is not necessarily last: the memory export may add a chore(vault) commit after it.
-    assert "log(p): %s" % time.strftime("%Y-%m-%d") in git(world.remote, "log", "-3", "--format=%s", "main").splitlines()
+    assert (
+        "log(p): %s" % time.strftime("%Y-%m-%d")
+        in git(world.remote, "log", "-3", "--format=%s", "main").splitlines()
+    )
 
 
 def test_a_failing_commit_is_reported_and_nothing_is_pushed(world):
@@ -300,8 +342,15 @@ def test_a_failing_commit_is_reported_and_nothing_is_pushed(world):
     write(world.a, "notes/n.md", "nota\n")
     remote_head = git(world.remote, "rev-parse", "main")
 
-    out = sync(world.a, HOME=str(world.tmp), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-               EMAIL="", GIT_AUTHOR_NAME="", GIT_COMMITTER_NAME="")
+    out = sync(
+        world.a,
+        HOME=str(world.tmp),
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        EMAIL="",
+        GIT_AUTHOR_NAME="",
+        GIT_COMMITTER_NAME="",
+    )
 
     assert "ERRO" in out and "commitar" in out
     assert git(world.remote, "rev-parse", "main") == remote_head
@@ -332,8 +381,14 @@ def test_session_end_hook_writes_the_autolog_and_it_reaches_the_remote(world):
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), BRIDGE_HOST="MAC")
 
     started = time.time()
-    subprocess.run([sys.executable, str(hook)], input=json.dumps({"cwd": str(repo), "reason": "exit"}),
-                   text=True, encoding="utf-8", env=env, check=True)
+    subprocess.run(
+        [sys.executable, str(hook)],
+        input=json.dumps({"cwd": str(repo), "reason": "exit"}),
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=True,
+    )
     returned_after = time.time() - started
     for _ in range(100):
         if (vault / ".git" / "brain-sync-last.json").exists():
@@ -349,6 +404,7 @@ def test_session_end_hook_writes_the_autolog_and_it_reaches_the_remote(world):
 
 
 # ------------------------------------------------------------------ review findings (2026-09-25)
+
 
 def test_a_stray_index_lock_is_refused_before_anything_is_committed(world):
     """Review finding: `git add` failed on the lock, "nothing staged" read as "nothing to do", and it said published."""
@@ -438,13 +494,15 @@ def test_a_lock_older_than_six_hours_is_taken_over_even_if_its_pid_answers(world
     assert "publicado" in sync(world.a)
 
 
-
 def test_control_windows_python_mangles_a_utf8_stdin(tmp_path):
     """Root cause: Windows Python decodes a piped stdin with cp1252; Claude Code sends UTF-8."""
     payload = json.dumps({"cwd": "C:\\Users\\user\\Documents\\Projeto_Café"}, ensure_ascii=False)
-    p = subprocess.run([sys.executable, "-c", "import json,sys; print(json.load(sys.stdin)['cwd'])"],
-                       input=payload.encode("utf-8"), capture_output=True,
-                       env=dict(os.environ, PYTHONIOENCODING="cp1252"))
+    p = subprocess.run(
+        [sys.executable, "-c", "import json,sys; print(json.load(sys.stdin)['cwd'])"],
+        input=payload.encode("utf-8"),
+        capture_output=True,
+        env=dict(os.environ, PYTHONIOENCODING="cp1252"),
+    )
 
     assert "Café" not in p.stdout.decode("cp1252")
 
@@ -456,12 +514,24 @@ def test_the_hook_reads_an_accented_cwd_even_with_a_cp1252_stdin(world):
     repo = world.tmp / "Projeto_Café"
     (repo / ".git").mkdir(parents=True)
     hook = ROOT / "scripts" / "session_end_log.py"
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), PYTHONIOENCODING="cp1252", BRAIN_SYNC_DISABLE="1")
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        USERPROFILE=str(home),
+        PYTHONIOENCODING="cp1252",
+        BRAIN_SYNC_DISABLE="1",
+    )
 
-    subprocess.run([sys.executable, str(hook)], env=env, check=True,
-                   input=json.dumps({"cwd": str(repo), "reason": "exit"}, ensure_ascii=False).encode("utf-8"))
+    subprocess.run(
+        [sys.executable, str(hook)],
+        env=env,
+        check=True,
+        input=json.dumps({"cwd": str(repo), "reason": "exit"}, ensure_ascii=False).encode("utf-8"),
+    )
 
-    assert (home / "obsidian-brain" / "logs" / "Projeto_Café" / (time.strftime("%Y-%m-%d") + ".md")).exists()
+    assert (
+        home / "obsidian-brain" / "logs" / "Projeto_Café" / (time.strftime("%Y-%m-%d") + ".md")
+    ).exists()
 
 
 def test_a_crlf_warning_on_stderr_is_not_read_as_a_conflicted_file(world):
@@ -483,8 +553,10 @@ def test_a_crlf_warning_on_stderr_is_not_read_as_a_conflicted_file(world):
 
 # ------------------------------------------------------------------ second Windows audit (2026-09-26)
 
+
 def load_brain_sync(vault):
     import importlib.util
+
     spec = importlib.util.spec_from_file_location("brain_sync_under_test", SYNC)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -556,7 +628,9 @@ def test_an_ignored_local_file_the_other_pc_starts_tracking_is_not_overwritten(w
     out = sync(world.b)
 
     assert "rascunhos/2026-09-26.md" in out and "publicado" not in out, out
-    assert (world.b / "logs/rascunhos/2026-09-26.md").read_text(encoding="utf-8") == "rascunho só deste PC\n"
+    assert (world.b / "logs/rascunhos/2026-09-26.md").read_text(
+        encoding="utf-8"
+    ) == "rascunho só deste PC\n"
     assert clean(world.b)
 
 
@@ -582,7 +656,9 @@ def test_a_plain_sync_exports_the_memory_so_the_hook_path_carries_it(world):
     out = sync(world.b)
 
     assert "publicado" in out, out
-    assert "lição aprendida no Windows" in git(world.remote, "show", "main:claude-memory/shared/note.md")
+    assert "lição aprendida no Windows" in git(
+        world.remote, "show", "main:claude-memory/shared/note.md"
+    )
 
 
 def test_memory_edited_on_both_pcs_is_a_visible_conflict_not_a_silent_overwrite(world):
@@ -601,6 +677,7 @@ def test_memory_edited_on_both_pcs_is_a_visible_conflict_not_a_silent_overwrite(
 
 # ------------------------------------------------------------------ memory as a link into the vault (2026-10-20)
 
+
 def slugify(path):
     return "".join(c if c.isascii() and c.isalnum() else "-" for c in str(path))
 
@@ -616,7 +693,10 @@ def linkable_project(world, vault, notes=None, repo_memory=None, name="shared"):
     slug = claude / "projects" / slugify(repo)
     slug.mkdir(parents=True, exist_ok=True)
     (slug / "s.jsonl").write_text(json.dumps({"cwd": str(repo)}) + "\n", encoding="utf-8")
-    for folder, files in ((slug / "memory", notes), (repo / "notes-main" / "memory", repo_memory)):
+    for folder, files in (
+        (slug / "memory", notes),
+        (repo / "notes-main" / "memory", repo_memory),
+    ):
         for file, text in (files or {}).items():
             folder.mkdir(parents=True, exist_ok=True)
             (folder / file).write_text(text, encoding="utf-8")
@@ -626,10 +706,15 @@ def linkable_project(world, vault, notes=None, repo_memory=None, name="shared"):
 
 
 def linked_to(slug, vault, name="shared"):
-    return os.path.islink(slug / "memory") and os.path.samefile(slug / "memory", vault / "claude-memory" / name)
+    return os.path.islink(slug / "memory") and os.path.samefile(
+        slug / "memory", vault / "claude-memory" / name
+    )
 
 
-@pytest.mark.skipif(os.name == "nt", reason="symlinks need Developer Mode on Windows; link_memory's tests cover junctions")
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="symlinks need Developer Mode on Windows; link_memory's tests cover junctions",
+)
 def test_a_new_slug_is_linked_into_the_vault_by_the_sync(world):
     slug = linkable_project(world, world.a, notes={"note.md": "nota nova\n"})
 
@@ -647,7 +732,9 @@ def test_a_project_the_sync_cannot_link_is_reported_and_the_rest_still_publishes
     sync(world.a)
     slug = linkable_project(world, world.a, notes={"note.md": "editada só aqui\n"})
     old = time.time() - 3600
-    os.utime(slug / "memory" / "note.md", (old, old))  # older than the vault's: the export leaves it too
+    os.utime(
+        slug / "memory" / "note.md", (old, old)
+    )  # older than the vault's: the export leaves it too
     write(world.a, "logs/p/x.md", "log\n")
 
     out = sync(world.a)
@@ -667,9 +754,11 @@ def test_a_note_written_while_the_sync_runs_is_committed_not_a_failed_rebase(wor
     sync(world.b)
     mark = (world.tmp / "hook-ran").as_posix()
     hook = world.a / ".git" / "hooks" / "post-commit"
-    hook.write_text("#!/bin/sh\n[ -e '%s' ] && exit 0\ntouch '%s'\n"
-                    "printf 'escrita no meio do sync\\n' > claude-memory/shared/note.md\n" % (mark, mark),
-                    encoding="utf-8")
+    hook.write_text(
+        "#!/bin/sh\n[ -e '%s' ] && exit 0\ntouch '%s'\n"
+        "printf 'escrita no meio do sync\\n' > claude-memory/shared/note.md\n" % (mark, mark),
+        encoding="utf-8",
+    )
     hook.chmod(0o755)
     write(world.a, "logs/p/a.md", "deste PC\n")
 
@@ -677,7 +766,9 @@ def test_a_note_written_while_the_sync_runs_is_committed_not_a_failed_rebase(wor
 
     assert "publicado" in out, out
     assert clean(world.a)
-    assert git(world.remote, "show", "main:claude-memory/shared/note.md") == "escrita no meio do sync"
+    assert (
+        git(world.remote, "show", "main:claude-memory/shared/note.md") == "escrita no meio do sync"
+    )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need Developer Mode on Windows")
@@ -701,7 +792,9 @@ def test_a_pc_that_pulled_its_project_repo_before_the_vault_links_without_a_conf
 
     assert "RECUSADO" not in out and "CONFLITO" not in out and "publicado" in out, out
     assert linked_to(slug, world.b)
-    assert (world.b / "claude-memory/shared/MEMORY.md").read_text(encoding="utf-8") == "- linha 1 editada de novo no Mac\n"
+    assert (world.b / "claude-memory/shared/MEMORY.md").read_text(
+        encoding="utf-8"
+    ) == "- linha 1 editada de novo no Mac\n"
     assert clean(world.b)
 
 
@@ -720,7 +813,9 @@ def test_a_refused_project_is_not_exported_over_the_vault(world):
 
     assert "RECUSADO shared" in out and "publicado" in out, out
     assert git(world.remote, "show", "main:claude-memory/shared/note.md") == "versão do Mac"
-    assert (slug / "memory" / "note.md").read_text(encoding="utf-8") == "cópia velha com data nova\n"
+    assert (slug / "memory" / "note.md").read_text(
+        encoding="utf-8"
+    ) == "cópia velha com data nova\n"
 
 
 def test_a_linker_that_crashes_is_reported_and_nothing_is_exported(world, capsys):
@@ -744,7 +839,9 @@ def test_the_export_gets_the_skipped_slugs_and_the_refused_projects(world, capsy
         "print('ERRO other: não consegui ler a memória (x). Nada foi mexido neste projeto.')\n"
         "print('pulado: -slug-dead (pasta do projeto não encontrada)')\n"
         "print('aplicado: 0 projeto(s) ligado(s), 2 recusado(s)/com erro, 1 slug(s) pulado(s).')\n"
-        "raise SystemExit(1)\n", encoding="utf-8")
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
     bridge = world.tmp / "bridge.py"
     bridge.write_text("import sys; print('WARN argv ' + repr(sys.argv[1:]))\n", encoding="utf-8")
     mod.LINKER, mod.BRIDGE = str(linker), str(bridge)
@@ -752,15 +849,21 @@ def test_the_export_gets_the_skipped_slugs_and_the_refused_projects(world, capsy
     mod.export_memory(mod.link_memory())
 
     out = capsys.readouterr().out
-    assert ("['export', '--no-host-warn', '--only', '-slug-dead', '--skip-project', 'Proj One', "
-            "'--skip-project', 'other']") in out, out
+    assert (
+        "['export', '--no-host-warn', '--only', '-slug-dead', '--skip-project', 'Proj One', "
+        "'--skip-project', 'other']"
+    ) in out, out
     assert "AVISO (memória): RECUSADO Proj One" in out and "AVISO (memória): ERRO other" in out
 
 
 def test_the_bridge_warnings_reach_the_sync_output(world):
     """The bridge prints "[memory-bridge] WARN ...": since 2026-09-26 the sync looked for
     lines STARTING with WARN/PROTECTED, so none of them ever reached /resume."""
-    write(world.a, "claude-memory/_hosts/OLDPC.json", json.dumps({"host": "OLDPC", "bridge_version": 5}))
+    write(
+        world.a,
+        "claude-memory/_hosts/OLDPC.json",
+        json.dumps({"host": "OLDPC", "bridge_version": 5}),
+    )
 
     out = sync(world.a)
 
@@ -779,22 +882,31 @@ def test_a_host_warning_reads_the_vault_after_the_pull_not_the_stale_disk(world)
     """2026-10-26: the Windows PC synced after a month away. Its disk still had the Mac's host
     file from 25/09 (v5) while origin had the Mac on v7 since 19/10. The export ran between
     the fetch and the rebase, read the stale file and printed "WARN host ... runs bridge v5"."""
-    publish_with_git(world.a, "claude-memory/_hosts/MAC.json", {"host": "MAC", "bridge_version": 5}, "Mac on v5")
+    publish_with_git(
+        world.a, "claude-memory/_hosts/MAC.json", {"host": "MAC", "bridge_version": 5}, "Mac on v5"
+    )
     git(world.b, "pull", "-q", "--rebase", "origin", "main")  # WINPC's disk: the Mac still on v5
-    (world.tmp / "claude-pc-a" / "projects").mkdir(parents=True)  # a real export: it publishes MAC.json
+    (world.tmp / "claude-pc-a" / "projects").mkdir(
+        parents=True
+    )  # a real export: it publishes MAC.json
     assert "publicado" in sync(world.a, host="MAC")  # the Mac updates and publishes today's version
 
     out = sync(world.b, host="WINPC")
 
     assert "publicado" in out, out
-    assert json.loads(git(world.b, "show", "HEAD:claude-memory/_hosts/MAC.json"))["bridge_version"] != 5
+    assert (
+        json.loads(git(world.b, "show", "HEAD:claude-memory/_hosts/MAC.json"))["bridge_version"]
+        != 5
+    )
     assert "WARN host MAC" not in out, out
 
 
 def test_a_host_on_an_old_bridge_is_named_in_the_sync_that_pulls_it(world):
     """The same order, other side: a host file that arrived WITH the pull was only seen by the
     next sync's export."""
-    publish_with_git(world.a, "claude-memory/_hosts/OLDPC.json", {"host": "OLDPC", "bridge_version": 5}, "old PC")
+    publish_with_git(
+        world.a, "claude-memory/_hosts/OLDPC.json", {"host": "OLDPC", "bridge_version": 5}, "old PC"
+    )
 
     out = sync(world.b, host="WINPC")
 
@@ -803,8 +915,12 @@ def test_a_host_on_an_old_bridge_is_named_in_the_sync_that_pulls_it(world):
 
 def test_a_host_on_an_old_bridge_is_named_even_when_the_push_fails_after_the_pull(world):
     """The rebase ran, so the disk has the other PC's files, even though the push did not go."""
-    publish_with_git(world.a, "claude-memory/_hosts/OLDPC.json", {"host": "OLDPC", "bridge_version": 5}, "old PC")
-    git(world.b, "config", "remote.origin.pushurl", str(world.tmp / "nowhere.git"))  # fetch works, push fails
+    publish_with_git(
+        world.a, "claude-memory/_hosts/OLDPC.json", {"host": "OLDPC", "bridge_version": 5}, "old PC"
+    )
+    git(
+        world.b, "config", "remote.origin.pushurl", str(world.tmp / "nowhere.git")
+    )  # fetch works, push fails
 
     out = sync(world.b, host="WINPC")
 
@@ -813,6 +929,7 @@ def test_a_host_on_an_old_bridge_is_named_even_when_the_push_fails_after_the_pul
 
 
 # ------------------------------------------------------------------ the setup repo itself (setup-sync)
+
 
 @pytest.fixture
 def setup_world(tmp_path):
@@ -824,14 +941,22 @@ def setup_world(tmp_path):
     git(seed, "add", "-A")
     git(seed, "commit", "-q", "-m", "v1")
     git(seed, "push", "-q", "origin", "main")
-    return SimpleNamespace(remote=remote, mac=clone(remote, tmp_path / "setup-mac", "MAC"),
-                           win=clone(remote, tmp_path / "setup-win", "WIN"))
+    return SimpleNamespace(
+        remote=remote,
+        mac=clone(remote, tmp_path / "setup-mac", "MAC"),
+        win=clone(remote, tmp_path / "setup-win", "WIN"),
+    )
 
 
 def setup_sync(checkout):
     e = dict(os.environ, BRAIN_SETUP_DIR=str(checkout), BRAIN_SYNC_TIMEOUT="20")
-    p = subprocess.run([sys.executable, str(SYNC), "setup-sync"], env=e, capture_output=True,
-                       text=True, encoding="utf-8")
+    p = subprocess.run(
+        [sys.executable, str(SYNC), "setup-sync"],
+        env=e,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     assert p.returncode == 0
     return p.stdout
 
@@ -849,7 +974,9 @@ def test_a_clean_setup_fast_forwards_to_what_the_other_pc_published(setup_world)
     out = setup_sync(setup_world.win)
 
     assert "atualizado" in out, out
-    assert (setup_world.win / "scripts" / "brain_sync.py").read_text(encoding="utf-8") == "v2 do Mac\n"
+    assert (setup_world.win / "scripts" / "brain_sync.py").read_text(
+        encoding="utf-8"
+    ) == "v2 do Mac\n"
 
 
 def test_uncommitted_setup_edits_are_reported_and_nothing_is_pulled(setup_world):
@@ -875,3 +1002,34 @@ def test_unpushed_setup_commits_are_reported(setup_world):
 
 def test_no_setup_checkout_is_silent(tmp_path):
     assert setup_sync(tmp_path / "nao-existe") == ""
+
+
+def test_without_the_env_var_the_setup_is_the_checkout_the_script_runs_from(tmp_path):
+    """The setup repo can be cloned under any name. ~/.claude/scripts links to its scripts/,
+    so the script finds its own checkout instead of assuming ~/claude-code-setup, even when
+    the BRAIN_SETUP_DIR written to settings.json does not reach the process."""
+    remote = tmp_path / "setup.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    seed = clone(remote, tmp_path / "seed", "SEED")
+    write(seed, "scripts/brain_sync.py", SYNC.read_text(encoding="utf-8"))
+    git(seed, "add", "-A")
+    git(seed, "commit", "-q", "-m", "v1")
+    git(seed, "push", "-q", "origin", "main")
+    mine = clone(remote, tmp_path / "any-name-setup", "WIN")
+    write(seed, "scripts/extra.py", "x\n")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-q", "-m", "v2")
+    git(seed, "push", "-q", "origin", "main")
+    env = {k: v for k, v in os.environ.items() if k != "BRAIN_SETUP_DIR"}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), BRAIN_SYNC_TIMEOUT="20")
+
+    p = subprocess.run(
+        [sys.executable, str(mine / "scripts" / "brain_sync.py"), "setup-sync"],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+    assert "atualizado" in p.stdout, p.stdout + p.stderr
+    assert (mine / "scripts" / "extra.py").exists()

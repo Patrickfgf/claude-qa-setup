@@ -38,7 +38,7 @@ without a commit. Network calls have a timeout and never prompt for credentials.
 Usage:
   brain_sync.py sync [--project NAME --date YYYY-MM-DD] [--background]
   brain_sync.py sync-bg [--project NAME]     # detach and return at once (SessionEnd hook)
-  brain_sync.py setup-sync                   # /resume: keep ~/claude-code-setup equal on both PCs
+  brain_sync.py setup-sync                   # /resume: fast-forward the setup checkout (never pushes)
 
 Env overrides (for testing): BRAIN_DIR, BRIDGE_HOST, BRAIN_SYNC_TIMEOUT,
 BRAIN_SYNC_LOCK_WAIT, BRAIN_SYNC_LOG, BRAIN_SETUP_DIR.
@@ -46,11 +46,11 @@ BRAIN_SYNC_LOCK_WAIT, BRAIN_SYNC_LOG, BRAIN_SETUP_DIR.
 
 import json
 import os
-from collections import namedtuple
 import socket
 import subprocess
 import sys
 import time
+from collections import namedtuple
 from datetime import datetime
 
 HOME = os.path.expanduser("~")
@@ -63,7 +63,18 @@ LOCK_WAIT_S = int(os.environ.get("BRAIN_SYNC_LOCK_WAIT", "30"))
 LOCK_STALE_S = 300  # a sync takes seconds; a lock this old whose owner cannot be checked is dead
 LOCK_MAX_S = 6 * 3600  # even with a live pid: after a reboot the pid may belong to someone else
 BG_LOG = os.environ.get("BRAIN_SYNC_LOG", os.path.join(HOME, ".claude", "logs", "brain_sync.log"))
-SETUP_DIR = os.environ.get("BRAIN_SETUP_DIR", os.path.join(HOME, "claude-code-setup"))
+
+
+def _own_checkout():
+    """The setup checkout this script runs from: ~/.claude/scripts is a link to <repo>/scripts
+    and realpath follows it, so the repo can be cloned under any name."""
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    return root if os.path.isdir(os.path.join(root, ".git")) else None
+
+
+SETUP_DIR = (
+    os.environ.get("BRAIN_SETUP_DIR") or _own_checkout() or os.path.join(HOME, "claude-code-setup")
+)
 
 # Never block on a credential prompt: in the background nobody is there to answer it.
 GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_EDITOR="true", GCM_INTERACTIVE="never")
@@ -96,9 +107,13 @@ def _kill_tree(proc):
     it hung the sync well past its timeout (Windows: subprocess.run waits on the pipes)."""
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
-                           creationflags=NO_WINDOW)
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                creationflags=NO_WINDOW,
+            )
         else:
             os.killpg(proc.pid, 9)  # its own group: see start_new_session in _run
     except (OSError, subprocess.TimeoutExpired):
@@ -112,8 +127,15 @@ def _kill_tree(proc):
 def _run(cmd, timeout=None, data=False):
     """(returncode, output) of cmd. stdout+stderr, or stdout only with data=True.
     A timeout kills the whole process tree and returns 124."""
-    kwargs = {"env": GIT_ENV, "stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE,
-              "stderr": subprocess.PIPE, "text": True, "encoding": "utf-8", "errors": "replace"}
+    kwargs = {
+        "env": GIT_ENV,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
     if os.name != "nt":
         kwargs["start_new_session"] = True  # a process group, so _kill_tree reaches the helpers
     else:
@@ -142,7 +164,9 @@ def git(*args, timeout=None, data=False):
     mixed in, that warning was read as one more conflicted file (every sync refused).
     core.quotepath=false: paths print as UTF-8 ("Projeto_Café"), not C-quoted octal
     ("Projeto_Jar\\303\\251"), which the conflict message's own git commands cannot use."""
-    return _run(["git", "-c", "core.quotepath=false", "-C", BRAIN_DIR, *args], timeout=timeout, data=data)
+    return _run(
+        ["git", "-c", "core.quotepath=false", "-C", BRAIN_DIR, *args], timeout=timeout, data=data
+    )
 
 
 def last_line(out, default):
@@ -170,6 +194,7 @@ class CommitFailed(Exception):
 
 
 # ---------------------------------------------------------------- lock + outcome record
+
 
 def _lock_owner_alive(path):
     """True/False when the pid written in the lock can be checked, None when it cannot
@@ -240,8 +265,13 @@ def release_lock(path):
 def record(outcome, detail, background):
     """Last outcome, inside .git/ (never committed). A background run has no audience,
     so the next foreground run reads this and repeats a failure out loud."""
-    data = {"when": datetime.now().isoformat(timespec="seconds"), "host": HOST,
-            "mode": "background" if background else "foreground", "outcome": outcome, "detail": detail}
+    data = {
+        "when": datetime.now().isoformat(timespec="seconds"),
+        "host": HOST,
+        "mode": "background" if background else "foreground",
+        "outcome": outcome,
+        "detail": detail,
+    }
     try:
         with open(git_path("brain-sync-last.json"), "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False)
@@ -256,35 +286,53 @@ def report_previous_background_failure():
     except (OSError, ValueError):
         return
     if last.get("mode") == "background" and last.get("outcome") not in ("ok", "nothing"):
-        say("AVISO: o sync em segundo plano de %s terminou em '%s': %s"
-            % (last.get("when"), last.get("outcome"), last.get("detail")))
+        say(
+            "AVISO: o sync em segundo plano de %s terminou em '%s': %s"
+            % (last.get("when"), last.get("outcome"), last.get("detail"))
+        )
 
 
 # ---------------------------------------------------------------- the procedure
 
+
 def preflight():
     """The current branch, or Refused. Runs before anything is committed."""
-    for name, label in (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge")):
+    for name, label in (
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+    ):
         if os.path.exists(git_path(name)):
-            raise Refused("há um %s inacabado em %s. Termine-o (git status mostra como) ou desfaça com "
-                          "'git %s --abort'; nada foi commitado agora." % (label, BRAIN_DIR, label))
+            raise Refused(
+                "há um %s inacabado em %s. Termine-o (git status mostra como) ou desfaça com "
+                "'git %s --abort'; nada foi commitado agora." % (label, BRAIN_DIR, label)
+            )
     rc, out = git("diff", "--name-only", "--diff-filter=U", data=True)
     if rc == 0 and out:
-        raise Refused("há arquivos com conflito não resolvido em %s (%s); resolva e commite antes. "
-                      "Nada foi commitado agora." % (BRAIN_DIR, ", ".join(out.splitlines())))
+        raise Refused(
+            "há arquivos com conflito não resolvido em %s (%s); resolva e commite antes. "
+            "Nada foi commitado agora." % (BRAIN_DIR, ", ".join(out.splitlines()))
+        )
     if os.path.exists(git_path("index.lock")):
-        raise Refused("existe %s: outro git está rodando no vault ou um git morreu no meio. Se nenhum "
-                      "git estiver rodando, apague esse arquivo. Nada foi commitado agora." % git_path("index.lock"))
+        raise Refused(
+            "existe %s: outro git está rodando no vault ou um git morreu no meio. Se nenhum "
+            "git estiver rodando, apague esse arquivo. Nada foi commitado agora."
+            % git_path("index.lock")
+        )
     rc, branch = git("symbolic-ref", "--short", "HEAD", data=True)
     if rc != 0 or not branch:
-        raise Refused("HEAD destacado em %s (nenhum branch ativo); rode 'git checkout main' lá. "
-                      "Nada foi commitado agora." % BRAIN_DIR)
+        raise Refused(
+            "HEAD destacado em %s (nenhum branch ativo); rode 'git checkout main' lá. "
+            "Nada foi commitado agora." % BRAIN_DIR
+        )
     return branch
 
 
 BRIDGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory_bridge.py")
 LINKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "link_memory.py")
-LINK_TIMEOUT_S = 300  # local disk only; killed midway, a slug could sit between its backup and its link
+LINK_TIMEOUT_S = (
+    300  # local disk only; killed midway, a slug could sit between its backup and its link
+)
 # What the export may touch after link_memory: only the slugs it could not name, never a
 # project it refused (see link_memory below).
 ExportScope = namedtuple("ExportScope", "only skip")
@@ -308,8 +356,10 @@ def link_memory():
     rc, out = _run([sys.executable, LINKER, "--apply"], timeout=LINK_TIMEOUT_S)
     lines = out.splitlines()
     if rc not in (0, 1) or not any(l.startswith("aplicado:") for l in lines):
-        say("AVISO: memória do Claude não ligada ao brain (%s); nenhuma memória exportada neste sync."
-            % last_line(out, "rc=%d" % rc))
+        say(
+            "AVISO: memória do Claude não ligada ao brain (%s); nenhuma memória exportada neste sync."
+            % last_line(out, "rc=%d" % rc)
+        )
         return ExportScope(set(), set())  # which projects were refused is unknown: export none
     linked, refused, kept, left_alone, problem, current = [], set(), {}, set(), False, None
     for line in lines:
@@ -323,15 +373,23 @@ def link_memory():
         elif line.startswith(("RECUSADO ", "ERRO ")):
             refused.add(line.split(" ", 1)[1].split(":")[0])
         elif line.startswith("pulado: "):
-            left_alone.add(line[len("pulado: "):].split(" (")[0])
+            left_alone.add(line[len("pulado: ") :].split(" (")[0])
         elif line.startswith("Pastas substituídas"):
             say("memória: " + line.strip())
         if problem:
             say("AVISO (memória): " + line.strip())
     for name in linked:
         if name not in refused:
-            say("memória de %s ligada ao brain%s" % (name, "" if name not in kept else
-                "; versões locais que o brain já tinha ficaram guardadas fora dele: " + ", ".join(kept[name])))
+            say(
+                "memória de %s ligada ao brain%s"
+                % (
+                    name,
+                    ""
+                    if name not in kept
+                    else "; versões locais que o brain já tinha ficaram guardadas fora dele: "
+                    + ", ".join(kept[name]),
+                )
+            )
     return ExportScope(left_alone, refused)
 
 
@@ -353,7 +411,10 @@ def export_memory(scope=None):
             cmd += ["--skip-project", name]
     rc, out = _run(cmd, timeout=NETWORK_TIMEOUT_S)
     if rc != 0:
-        say("AVISO: memória do Claude não exportada (%s); o resto do sync segue." % last_line(out, "rc=%d" % rc))
+        say(
+            "AVISO: memória do Claude não exportada (%s); o resto do sync segue."
+            % last_line(out, "rc=%d" % rc)
+        )
         return
     relay_bridge_warnings(out)
 
@@ -361,8 +422,10 @@ def export_memory(scope=None):
 def relay_bridge_warnings(out):
     for line in out.splitlines():
         line = line.strip()
-        if line.startswith("[memory-bridge] "):  # every bridge line has it; unstripped, none ever matched
-            line = line[len("[memory-bridge] "):]
+        if line.startswith(
+            "[memory-bridge] "
+        ):  # every bridge line has it; unstripped, none ever matched
+            line = line[len("[memory-bridge] ") :]
         if line.startswith(("PROTECTED", "WARN")):
             say("AVISO (memória): " + line)
 
@@ -395,7 +458,9 @@ def commit_local(project, date):
 
     def add(*paths):
         rc, out = git("add", *paths)
-        if rc != 0:  # e.g. an index.lock that appeared meanwhile: never read "nothing staged" as "nothing to do"
+        if (
+            rc != 0
+        ):  # e.g. an index.lock that appeared meanwhile: never read "nothing staged" as "nothing to do"
             raise CommitFailed(last_line(out, "git add falhou"))
 
     def commit(message, label):
@@ -407,7 +472,10 @@ def commit_local(project, date):
     if project and os.path.isdir(os.path.join(BRAIN_DIR, "logs", project)):
         add("--", "logs/" + project)
         if git("diff", "--cached", "--quiet")[0] != 0:
-            commit("log(%s): %s" % (project, date or datetime.now().strftime("%Y-%m-%d")), "log(%s)" % project)
+            commit(
+                "log(%s): %s" % (project, date or datetime.now().strftime("%Y-%m-%d")),
+                "log(%s)" % project,
+            )
     add("-A")
     if git("diff", "--cached", "--quiet")[0] != 0:
         commit("chore(vault): sync de %s" % HOST, "chore(vault)")
@@ -446,7 +514,9 @@ def ignored_files_the_rebase_would_overwrite(branch):
     ignored = set(filter(None, out.split("\0"))) if rc == 0 else set()
     if not ignored:
         return []
-    rc, out = git("diff", "-z", "--name-only", "--diff-filter=AM", "HEAD", "origin/" + branch, data=True)
+    rc, out = git(
+        "diff", "-z", "--name-only", "--diff-filter=AM", "HEAD", "origin/" + branch, data=True
+    )
     incoming = [p for p in out.split("\0") if p in ignored] if rc == 0 else []
     clobbered = []
     for path in incoming:
@@ -494,9 +564,12 @@ def pull(branch, fetched=False):
         if rebase_open():
             arc, aout = git("rebase", "--abort")
             if arc != 0 or rebase_open():
-                return ("stuck", "o rebase não pôde ser desfeito (%s). Seus commits estão no reflog. Em %s: "
-                        "se nenhum git estiver rodando, apague .git/index.lock e rode 'git rebase --abort'."
-                        % (last_line(aout, "rebase --abort falhou"), BRAIN_DIR))
+                return (
+                    "stuck",
+                    "o rebase não pôde ser desfeito (%s). Seus commits estão no reflog. Em %s: "
+                    "se nenhum git estiver rodando, apague .git/index.lock e rode 'git rebase --abort'."
+                    % (last_line(aout, "rebase --abort falhou"), BRAIN_DIR),
+                )
         if files:
             return ("conflict", files)
         if last_try or not dirty():  # dirty: one more note landed between the commit and the rebase
@@ -531,7 +604,10 @@ def publish(branch, fetch_error=None):
             return result
         pushed = push(branch)
         if pushed == "race":
-            return ("offline", "o outro PC publicou duas vezes durante este sync; o próximo sync envia")
+            return (
+                "offline",
+                "o outro PC publicou duas vezes durante este sync; o próximo sync envia",
+            )
     return pushed
 
 
@@ -545,7 +621,10 @@ def sync(project=None, date=None, background=False):
     has_remote = git("remote", "get-url", "origin")[0] == 0
     lock = acquire_lock()
     if not lock:
-        say("outro sync em andamento há mais de %ss; nada feito agora (o próximo sync leva tudo)" % LOCK_WAIT_S)
+        say(
+            "outro sync em andamento há mais de %ss; nada feito agora (o próximo sync leva tudo)"
+            % LOCK_WAIT_S
+        )
         record("locked", "lock ocupado", background)
         return
     try:
@@ -567,39 +646,54 @@ def sync(project=None, date=None, background=False):
             return
         ignored = ignored_project_logs(project)
         if ignored:
-            say("AVISO: %d arquivo(s) em logs/%s estão no .gitignore e não sincronizam: %s"
-                % (len(ignored), project, ", ".join(ignored)))
+            say(
+                "AVISO: %d arquivo(s) em logs/%s estão no .gitignore e não sincronizam: %s"
+                % (len(ignored), project, ", ".join(ignored))
+            )
         if not has_remote:
-            say("sem remote 'origin'; %s" % ("commit local: " + ", ".join(made) if made else "nada a commitar"))
+            say(
+                "sem remote 'origin'; %s"
+                % ("commit local: " + ", ".join(made) if made else "nada a commitar")
+            )
             record("ok", "sem remote", background)
             warn_outdated_hosts()  # no remote: this disk is all there is
             return
         result = publish(branch, fetch_error)
         if result == "ok":
-            say("brain publicado em origin/%s%s" % (branch, " (" + ", ".join(made) + ")" if made else ""))
+            say(
+                "brain publicado em origin/%s%s"
+                % (branch, " (" + ", ".join(made) + ")" if made else "")
+            )
             record("ok", ", ".join(made) or "nada novo", background)
         elif result[0] == "conflict":
             files = ", ".join(result[1])
-            detail = ("os dois PCs editaram %s. Seus commits locais estão salvos e o repo ficou limpo. "
-                      "Para resolver: cd %s && git pull --rebase origin %s, edite o arquivo, "
-                      "git add <arquivo> && git rebase --continue && git push origin %s"
-                      % (files, BRAIN_DIR, branch, branch))
+            detail = (
+                "os dois PCs editaram %s. Seus commits locais estão salvos e o repo ficou limpo. "
+                "Para resolver: cd %s && git pull --rebase origin %s, edite o arquivo, "
+                "git add <arquivo> && git rebase --continue && git push origin %s"
+                % (files, BRAIN_DIR, branch, branch)
+            )
             say("CONFLITO: " + detail)
             record("conflict", detail, background)
         elif result[0] == "clobber":
             files = ", ".join(result[1])
-            detail = ("o outro PC passou a versionar %s, que aqui está no .gitignore e tem conteúdo "
-                      "diferente; o rebase apagaria a versão local sem aviso. Nada foi integrado. Em %s: "
-                      "mova o arquivo local para fora do vault (ou junte o conteúdo) e rode o sync de novo."
-                      % (files, BRAIN_DIR))
+            detail = (
+                "o outro PC passou a versionar %s, que aqui está no .gitignore e tem conteúdo "
+                "diferente; o rebase apagaria a versão local sem aviso. Nada foi integrado. Em %s: "
+                "mova o arquivo local para fora do vault (ou junte o conteúdo) e rode o sync de novo."
+                % (files, BRAIN_DIR)
+            )
             say("RECUSADO: " + detail)
             record("refused", detail, background)
         elif result[0] == "stuck":
             say("ERRO: " + result[1])
             record("stuck", result[1], background)
         elif result[0] == "blocked":
-            detail = ("o remoto recusou o push de propósito (%s). Não é rede: algum commit local precisa "
-                      "ser revisto (arquivo grande? regra do repositório?). Commits locais salvos." % result[1])
+            detail = (
+                "o remoto recusou o push de propósito (%s). Não é rede: algum commit local precisa "
+                "ser revisto (arquivo grande? regra do repositório?). Commits locais salvos."
+                % result[1]
+            )
             say("BLOQUEADO: " + detail)
             record("blocked", detail, background)
         else:
@@ -637,21 +731,36 @@ def setup_sync():
     behind = int(behind) if rc_b == 0 and behind.isdigit() else 0
     name = "setup: "
     if dirty:
-        print(name + "AVISO: %d arquivo(s) não commitado(s) em %s (%s). Os scripts e skills de sync "
-              "em uso SÃO esses arquivos: commite e dê push para a outra máquina receber."
-              % (len(dirty), SETUP_DIR, ", ".join(dirty[:5]) + (" ..." if len(dirty) > 5 else "")), flush=True)
+        print(
+            name + "AVISO: %d arquivo(s) não commitado(s) em %s (%s). Os scripts e skills de sync "
+            "em uso SÃO esses arquivos: commite e dê push para a outra máquina receber."
+            % (len(dirty), SETUP_DIR, ", ".join(dirty[:5]) + (" ..." if len(dirty) > 5 else "")),
+            flush=True,
+        )
     if ahead:
-        print(name + "AVISO: %d commit(s) não enviado(s) em %s; rode: git -C \"%s\" push"
-              % (ahead, SETUP_DIR, SETUP_DIR), flush=True)
+        print(
+            name
+            + 'AVISO: %d commit(s) não enviado(s) em %s; rode: git -C "%s" push'
+            % (ahead, SETUP_DIR, SETUP_DIR),
+            flush=True,
+        )
     if behind and not dirty and not ahead:
         rc, out = sgit("merge", "-q", "--ff-only", "@{u}")
         if rc == 0:
             print(name + "atualizado com %d commit(s) da outra máquina." % behind, flush=True)
         else:
-            print(name + "AVISO: não consegui atualizar %s (%s)" % (SETUP_DIR, last_line(out, "merge falhou")), flush=True)
+            print(
+                name
+                + "AVISO: não consegui atualizar %s (%s)"
+                % (SETUP_DIR, last_line(out, "merge falhou")),
+                flush=True,
+            )
     elif behind:
-        print(name + "AVISO: a outra máquina publicou %d commit(s) do setup, mas há trabalho local; "
-              "integre à mão: git -C \"%s\" pull --rebase" % (behind, SETUP_DIR), flush=True)
+        print(
+            name + "AVISO: a outra máquina publicou %d commit(s) do setup, mas há trabalho local; "
+            'integre à mão: git -C "%s" pull --rebase' % (behind, SETUP_DIR),
+            flush=True,
+        )
     if not fetched:
         print(name + "sem acesso ao remoto agora; comparado com o último fetch.", flush=True)
 
@@ -668,7 +777,9 @@ def spawn_background(project=None):
         log.flush()
         kwargs = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": log, "close_fds": True}
         if os.name != "nt":
-            kwargs["start_new_session"] = True  # survives the parent (the Claude Code session) exiting
+            kwargs["start_new_session"] = (
+                True  # survives the parent (the Claude Code session) exiting
+            )
             subprocess.Popen(cmd, **kwargs)  # the child keeps its own copy of the log handle
             return
         # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, plus CREATE_BREAKAWAY_FROM_JOB so a
@@ -686,7 +797,11 @@ def main(argv):
     cmd = args[0] if args else "sync"
 
     def opt(name):
-        return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+        return (
+            args[args.index(name) + 1]
+            if name in args and args.index(name) + 1 < len(args)
+            else None
+        )
 
     if cmd == "sync":
         sync(project=opt("--project"), date=opt("--date"), background="--background" in args)
@@ -695,7 +810,10 @@ def main(argv):
     elif cmd == "setup-sync":
         setup_sync()
     else:
-        say("comando desconhecido %r; use: sync [--project N --date D] | sync-bg [--project N] | setup-sync" % cmd)
+        say(
+            "comando desconhecido %r; use: sync [--project N --date D] | sync-bg [--project N] | setup-sync"
+            % cmd
+        )
     return 0
 
 
