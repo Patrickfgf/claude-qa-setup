@@ -260,3 +260,46 @@ def test_commit_all_checks_tracked_changes_that_are_not_staged_yet(repo):
     out = run_guard(commit_payload(repo, 'git commit -am "x"'))
 
     assert out.returncode == 2
+
+
+def test_a_cd_into_a_missing_directory_asks_instead_of_allowing(repo):
+    stage(repo, "app.py", "KEY = '%s'\n" % FAKE_AWS_KEY)
+
+    out = run_guard(commit_payload(repo, 'cd nao-existe && git commit -m "x"'))
+
+    assert (out.returncode, decision(out)) == (0, "ask")
+
+
+def test_a_git_add_inside_bash_dash_c_still_counts_as_staging(repo):
+    (repo / "app.py").write_text("KEY = '%s'\n" % FAKE_AWS_KEY, encoding="utf-8")
+
+    out = run_guard(commit_payload(repo, 'bash -c "git add app.py" && git commit -m "x"'))
+
+    assert out.returncode == 2
+
+
+def test_an_abbreviated_long_option_is_read_like_git_reads_it(repo):
+    (repo / "README.md").write_text("seed\nKEY = '%s'\n" % FAKE_AWS_KEY, encoding="utf-8")
+
+    out = run_guard(commit_payload(repo, 'git commit --al -m "x"'))
+
+    assert out.returncode == 2
+
+
+@pytest.mark.parametrize("command", [
+    'GIT_INDEX_FILE=other.idx git commit -m "x"',
+    'export GIT_DIR=elsewhere; git commit -m "x"',
+    'C=commit; git $C -m "x"',
+])
+def test_commands_the_guard_cannot_follow_ask_the_user(repo, command):
+    out = run_guard(commit_payload(repo, command))
+
+    assert (out.returncode, decision(out)) == (0, "ask"), command
+
+
+def test_quotes_inside_the_subcommand_do_not_hide_a_commit(repo):
+    stage(repo, "app.py", "KEY = '%s'\n" % FAKE_AWS_KEY)
+
+    out = run_guard(commit_payload(repo, 'git com""mit -m "x"'))
+
+    assert out.returncode == 2

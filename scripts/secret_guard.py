@@ -12,13 +12,18 @@ Two tiers, so a QA repo full of test fixtures stays usable:
          (AWS access key, private key header, GitHub/Slack/Stripe live/Anthropic tokens).
   ASK    a hard-coded password/secret/token literal: often a test fixture, sometimes real.
 
+Threat model: an ACCIDENTAL commit of a secret by Claude or by the user through Claude's
+Bash tool. It is not a defense against someone evading it on purpose; still, every
+command it cannot follow (a dynamic subcommand, GIT_DIR/GIT_INDEX_FILE in the command,
+a directory that is not a repo after `cd`/`-C`, unbalanced quotes, a failing git, an
+internal error) falls back to "ask", never to a silent allow.
+
 The hook runs BEFORE the command. When the command can change what gets committed
 (`git add ... && git commit`, `commit -a`, `commit <paths>`, `--include`/`--only`), the
 index is not final yet, so the guard scans the working tree against HEAD plus untracked
 files: an over-approximation that may flag a file the commit would not take. Only ADDED
 lines are scanned, so deleting a secret is never blocked. Findings name the file, line
-and kind, never the value. A command it cannot parse, a git that fails, or an internal
-error all fall back to "ask", never to a silent allow.
+and kind, never the value.
 
 Not covered: git aliases (`git ci`) and commits made outside Claude's Bash tool.
 A git pre-commit hook would see the final index, but on Windows it needs per-repo
@@ -57,6 +62,7 @@ LOW = [
 ]
 
 LOOSE_COMMIT = re.compile(r"\bgit\b.*\bcommit\b", re.S)
+GIT_ENV = re.compile(r"\bGIT_(DIR|INDEX_FILE|WORK_TREE|OBJECT_DIRECTORY|COMMON_DIR|NAMESPACE)\b")
 SEPARATORS = {";", "&", "&&", "|", "||", "(", ")", "\n", "<", ">", ">>", "<<", ";;", "|&", "&>"}
 GIT_OPTS_WITH_VALUE = {
     "-C",
@@ -79,7 +85,7 @@ INDEX_CHANGERS = {
     "stash",
     "update-index",
 }
-COMMIT_LONG_WITH_VALUE = {
+COMMIT_LONG_WITH_VALUE = (
     "--message",
     "--file",
     "--author",
@@ -91,8 +97,15 @@ COMMIT_LONG_WITH_VALUE = {
     "--squash",
     "--cleanup",
     "--trailer",
-}
-COMMIT_LONG_WORKTREE = {"--all", "--include", "--only", "--pathspec-from-file"}
+)
+COMMIT_LONG_WORKTREE = (
+    "--all",
+    "--include",
+    "--only",
+    "--pathspec-from-file",
+    "--interactive",
+    "--patch",
+)
 DIFF_OPTS = [
     "--unified=0",
     "--no-color",
@@ -112,12 +125,19 @@ MAX_DEPTH = 3
 
 
 def tokenize(command):
-    """Words and separators of a shell command; quotes kept together. ValueError if unbalanced."""
+    """Words and separators of a shell command; quotes removed but kept together.
+    ValueError if the quotes are unbalanced."""
     lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
     return list(lex)
+
+
+def long_option(tok, options):
+    """git accepts any unambiguous prefix of a long option (`--al` is `--all`)."""
+    name = tok.split("=", 1)[0]
+    return name in options or (len(name) > 3 and any(o.startswith(name) for o in options))
 
 
 def commit_mode(args):
@@ -128,14 +148,13 @@ def commit_mode(args):
         if tok == "--":
             return "worktree" if args[i + 1 :] else "staged"
         if tok.startswith("--"):
-            name = tok.split("=", 1)[0]
-            if name in COMMIT_LONG_WORKTREE:
+            if long_option(tok, COMMIT_LONG_WORKTREE):
                 return "worktree"
-            if name in COMMIT_LONG_WITH_VALUE and "=" not in tok:
+            if long_option(tok, COMMIT_LONG_WITH_VALUE) and "=" not in tok:
                 i += 1
         elif tok.startswith("-") and len(tok) > 1:
             for j, ch in enumerate(tok[1:]):
-                if ch in "aio":
+                if ch in "aiop":
                     return "worktree"
                 if ch in "mFcCt":  # the value is the rest of the cluster, or the next word
                     i += 1 if j == len(tok) - 2 else 0
@@ -148,39 +167,42 @@ def commit_mode(args):
     return "staged"
 
 
-def find_commits(command, cwd, depth=0):
-    """[(cwd, forwarded_git_opts, mode)] for every `git commit` the command runs."""
-    found, index_touched = [], False
-    segment = []
-    for tok in tokenize(command) + ["\n"]:
-        if tok not in SEPARATORS:
-            segment.append(tok)
-            continue
-        words, segment = [w.strip("`") for w in segment], []
-        if not words:
-            continue
-        if words[0] in ("cd", "pushd"):
-            target = (
-                os.path.expandvars(os.path.expanduser(words[1]))
-                if len(words) > 1
-                else os.path.expanduser("~")
-            )
-            cwd = os.path.join(cwd, target)
-            continue
+class Walk:
+    """Every `git commit` a command runs, as (cwd, forwarded git options, mode, moved), where
+    mode is 'staged', 'worktree' or 'ask:<reason>' and moved says the directory came from
+    the command (`cd`, `-C`, `--git-dir`) rather than from the session."""
+
+    def __init__(self):
+        self.found, self.index_touched = [], False
+
+    def run(self, command, cwd, moved=False, depth=0):
+        segment = []
+        for tok in tokenize(command) + ["\n"]:
+            if tok not in SEPARATORS:
+                segment.append(tok)
+                continue
+            words, segment = [w.strip("`") for w in segment], []
+            if not words:
+                continue
+            if words[0] in ("cd", "pushd"):
+                target = words[1] if len(words) > 1 else "~"
+                cwd, moved = os.path.join(cwd, os.path.expandvars(os.path.expanduser(target))), True
+            elif not self.git_segment(words, cwd, moved) and depth < MAX_DEPTH:
+                for w in words:  # `bash -c "git add x && git commit"`
+                    if re.search(r"\s", w):
+                        self.run(w, cwd, moved, depth + 1)
+
+    def git_segment(self, words, cwd, moved):
+        """Handle a segment that runs git; False if it does not."""
         git_at = next(
             (k for k, w in enumerate(words) if os.path.basename(w).lower() in ("git", "git.exe")),
             None,
         )
         if git_at is None:
-            if depth < MAX_DEPTH:  # `bash -c "git commit ..."`
-                for w in words:
-                    if "commit" in w and re.search(r"\s", w):
-                        found += find_commits(w, cwd, depth + 1)
-            continue
+            return False
         k, fwd = git_at + 1, []
         while k < len(words) and words[k].startswith("-"):
-            opt = words[k].split("=", 1)[0]
-            takes_value = words[k] in GIT_OPTS_WITH_VALUE
+            opt, takes_value = words[k].split("=", 1)[0], words[k] in GIT_OPTS_WITH_VALUE
             if opt in ("-C", "--git-dir", "--work-tree"):
                 value = (
                     words[k + 1]
@@ -190,12 +212,14 @@ def find_commits(command, cwd, depth=0):
                 fwd += [opt, os.path.expandvars(os.path.expanduser(value))]
             k += 2 if takes_value else 1
         sub = words[k] if k < len(words) else ""
-        if sub in INDEX_CHANGERS:
-            index_touched = True
+        if "$" in sub:
+            self.found.append((cwd, tuple(fwd), "ask:subcomando do git montado em variável", moved))
+        elif sub in INDEX_CHANGERS:
+            self.index_touched = True
         elif sub == "commit":
-            mode = "worktree" if index_touched else commit_mode(words[k + 1 :])
-            found.append((cwd, tuple(fwd), mode))
-    return found
+            mode = "worktree" if self.index_touched else commit_mode(words[k + 1 :])
+            self.found.append((cwd, tuple(fwd), mode, moved or bool(fwd)))
+        return True
 
 
 # ------------------------------------------------------------------ git
@@ -304,10 +328,14 @@ def changes(cwd, fwd, mode):
     return [n for n in names.split("\0") if n] + extra, lines
 
 
-def scan(cwd, fwd, mode):
+def scan(cwd, fwd, mode, moved):
     """(blocks, asks): human-readable findings; the matched values are never included."""
+    if mode.startswith("ask:"):
+        return [], [mode[4:]]
     if git(cwd, fwd, "rev-parse", "--git-dir") is None:
-        return [], []  # not a repository: the commit itself will fail
+        # The session's own directory is not a repo: the commit fails by itself. A directory
+        # the command moved to may simply not exist yet, so the guard cannot vouch for it.
+        return [], (["não achei o repositório em %s" % cwd] if moved else [])
     found = changes(cwd, fwd, mode)
     if found is None:
         return [], ["não consegui ler o que vai ser commitado em %s" % cwd]
@@ -351,20 +379,27 @@ def main():
     if not isinstance(payload, dict):
         return 0
     command = (payload.get("tool_input") or {}).get("command") or ""
-    if not isinstance(command, str) or "commit" not in command:
+    if not isinstance(command, str) or "commit" not in re.sub(r"[\"'\\]", "", command):
         return 0
     cwd = payload.get("cwd") or os.getcwd()
+    walk = Walk()
     try:
-        commits = find_commits(command, cwd)
+        walk.run(command, cwd)
     except ValueError:
         return (
             ask(["não consegui interpretar o comando; confira o que vai ser commitado"])
             if LOOSE_COMMIT.search(command)
             else 0
         )
+    if walk.found and GIT_ENV.search(command):
+        return ask(
+            [
+                "o comando muda GIT_DIR/GIT_INDEX_FILE e o guard não consegue seguir; confira o commit"
+            ]
+        )
     blocks, asks, worktree = [], [], False
-    for repo, fwd, mode in dict.fromkeys(commits):
-        b, a = scan(repo, fwd, mode)
+    for repo, fwd, mode, moved in dict.fromkeys(walk.found):
+        b, a = scan(repo, fwd, mode, moved)
         blocks, asks, worktree = (
             blocks + b,
             asks + a,
@@ -390,7 +425,7 @@ def main():
     if asks:
         return ask(
             [
-                "possível segredo literal, confirme se é só dado de teste%s: %s"
+                "possível segredo ou commit não verificado%s: %s"
                 % (note, "; ".join(dict.fromkeys(asks)))
             ]
         )
