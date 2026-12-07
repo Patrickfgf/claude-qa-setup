@@ -6,13 +6,7 @@
   "skillListingBudgetFraction": 0.03,
   "permissions": {
     "allow": [
-      "Bash(git status:*)",
-      "Bash(git diff:*)",
-      "Bash(git log:*)",
-      "Bash(git show:*)",
-      "Bash(git branch:*)",
-      "Bash(python -m pytest:*)",
-      "Bash(pytest:*)"
+      "Bash(git status:*)"
     ],
     "deny": [
       "Read(**/.env)",
