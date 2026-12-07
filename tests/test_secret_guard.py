@@ -487,6 +487,8 @@ def test_cd_to_a_directory_the_guard_cannot_know_asks(repo, command):
     'client_secret_value = "abcd1234abcd"',
     'authtoken = "abcd1234abcd"',
     'ACCESSTOKEN = "abcd1234abcd"',
+    'password_for_the_reporting_service_in_staging = "abcd1234abcd"',
+    'password_' + 'x' * 40 + ' = "abcd1234abcd"',
 ])
 def test_secret_names_with_a_suffix_still_ask(repo, line):
     stage(repo, "app.py", line + "\n")

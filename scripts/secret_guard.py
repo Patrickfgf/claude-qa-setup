@@ -81,6 +81,18 @@ LOW = [
     ("credencial em URL", re.compile(r"""(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@'"]+:[^/\s@'"]{3,}@""")),
     ("chave Stripe de teste", re.compile(r"\b[rs]k_test_[0-9A-Za-z]{10,}")),
 ]
+# Backstop for names too long for SECRET_NAME's bounded suffix. The lookbehind lets each
+# identifier be tried from its first character only, so this pass is linear too; any
+# keyword in a long name is enough (no benign list here: such names are rare).
+LONG_NAME_LITERAL = re.compile(
+    r"""(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{40,})["']?\s*[:=]\s*["'][^"'\s$]{4,}["']"""
+)
+SECRET_WORD = re.compile(r"(?i)password|passwd|pwd|senha|secret|api[_-]?key|token")
+
+
+def long_secret_name(text):
+    return any(SECRET_WORD.search(m.group(1)) for m in LONG_NAME_LITERAL.finditer(text))
+
 
 LOOSE_COMMIT = re.compile(r"\bgit\b.*\bcommit\b", re.S)
 GIT_ENV = re.compile(r"\bGIT_(DIR|INDEX_FILE|WORK_TREE|OBJECT_DIRECTORY|COMMON_DIR|NAMESPACE)\b")
@@ -506,6 +518,8 @@ def scan(cwd, fwd, mode, moved):
             break
         blocks += ["%s em %s:%d" % (label, path, line) for label, rx in HIGH if rx.search(text)]
         asks += ["%s em %s:%d" % (label, path, line) for label, rx in LOW if rx.search(text)]
+        if long_secret_name(text):
+            asks.append("senha/segredo literal em %s:%d" % (path, line))  # same text: deduplicated
     return blocks, asks
 
 
