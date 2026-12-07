@@ -203,3 +203,59 @@ def test_an_existing_vault_with_a_remote_is_left_alone(setup_copy, home):
     assert "remote" in out.stdout
     assert git(brain, "remote") == "origin"
     assert not (brain / "Templates").exists()
+
+
+def test_a_refused_link_does_not_leave_a_hook_that_blocks_every_command(setup_copy, home):
+    scripts = home["claude"] / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "company_tool.py").write_text("x = 1\n", encoding="utf-8")  # differs from the repo: refused
+
+    out = install(setup_copy, home)
+
+    assert out.returncode != 0
+    assert "secret_guard" in out.stdout  # the user is told the guard was NOT installed
+    cfg = settings(home) if (home["claude"] / "settings.json").exists() else {}
+    assert not any("secret_guard.py" in c for c in hook_commands(cfg, "PreToolUse"))
+    assert (scripts / "company_tool.py").read_text(encoding="utf-8") == "x = 1\n"
+
+
+def test_the_vault_commit_ignores_signing_and_hooks_from_the_global_git_config(setup_copy, home, tmp_path):
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = gpg-that-does-not-exist\n", encoding="utf-8")
+    env_home = dict(home)
+
+    out = subprocess.run([sys.executable, str(setup_copy / "install.py")], capture_output=True, text=True,
+                         encoding="utf-8", env=dict(os.environ, CLAUDE_DIR=str(env_home["claude"]),
+                                                    BRAIN_DIR=str(env_home["brain"]), HOME=str(tmp_path),
+                                                    USERPROFILE=str(tmp_path), GIT_CONFIG_GLOBAL=str(cfg)))
+
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert git(home["brain"], "rev-list", "--count", "HEAD") == "1"
+
+
+def test_a_vault_left_without_commits_is_reported(setup_copy, home):
+    home["brain"].mkdir()
+    git(home["brain"], "init", "-q")
+
+    out = install(setup_copy, home)
+
+    assert "nenhum commit" in out.stdout
+
+
+def test_settings_that_are_not_an_object_stop_before_writing_anything(setup_copy, home):
+    home["claude"].mkdir()
+    (home["claude"] / "settings.json").write_text("[]", encoding="utf-8")
+
+    out = install(setup_copy, home)
+
+    assert out.returncode != 0
+    assert sorted(p.name for p in home["claude"].iterdir()) == ["settings.json"]
+
+
+def test_packs_can_be_given_as_separate_words(setup_copy, home):
+    """PowerShell 5.1 turns an unquoted `jira,docker` into two arguments."""
+    out = install(setup_copy, home, "--with", "jira", "docker")
+
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert (home["claude"] / "agents" / "docker-expert.md").is_file()
+    assert (home["claude"] / "commands" / "jira.md").is_file()

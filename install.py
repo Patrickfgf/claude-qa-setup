@@ -93,9 +93,9 @@ def choose_packs(option, manifest):
     if option is None:
         kept = [p for p in manifest.get("packs", []) if p in available]
         return kept
-    if option.strip().lower() == "none":
+    chosen = [p.strip() for word in option for p in word.split(",") if p.strip()]
+    if [p.lower() for p in chosen] == ["none"]:
         return []
-    chosen = [p.strip() for p in option.split(",") if p.strip()]
     unknown = [p for p in chosen if p not in available]
     if unknown:
         raise SetupError(
@@ -111,7 +111,12 @@ def preflight(args):
     if shutil.which("git") is None:
         raise SetupError("git não encontrado no PATH")
     base = read_json(BASE_SETTINGS, "config/settings.base.json") or {}
-    user = read_json(SETTINGS, "settings.json") or {}
+    user = read_json(SETTINGS, "settings.json")
+    user = {} if user is None else user
+    if not isinstance(user, dict) or not isinstance(base, dict):
+        raise SetupError(
+            "%s precisa ser um objeto JSON ({...}). Corrija e rode de novo." % SETTINGS
+        )
     try:
         manifest = read_json(MANIFEST, "manifesto do instalador") or {}
     except SetupError as exc:
@@ -256,10 +261,14 @@ def interpreter_is_gone(command):
     return os.path.isabs(exe) and not os.path.isfile(exe)
 
 
-def with_guard_and_setup_dir(cfg):
-    """A copy of cfg pointing env.BRAIN_SETUP_DIR here, with the secret_guard hook added once."""
+def with_guard_and_setup_dir(cfg, add_guard=True):
+    """A copy of cfg pointing env.BRAIN_SETUP_DIR here, with the secret_guard hook added once.
+    add_guard=False when the guard script is missing: `python missing.py` exits 2, which a
+    PreToolUse hook reads as BLOCK, so the hook would stop every Bash command."""
     cfg = json.loads(json.dumps(cfg))
     cfg.setdefault("env", {})["BRAIN_SETUP_DIR"] = REPO
+    if not add_guard:
+        return cfg
     command = '"%s" "%s"' % (sys.executable, GUARD)
     groups = cfg.setdefault("hooks", {}).setdefault("PreToolUse", [])
     for group in groups:
@@ -314,6 +323,12 @@ def ensure_vault(dry):
                 'Não mexi nele. Para usar: git -C "%s" init' % (BRAIN_DIR, BRAIN_DIR)
             )
             return
+        rc, _ = git(BRAIN_DIR, "rev-parse", "--verify", "-q", "HEAD")
+        if rc != 0:
+            say(
+                "AVISO: o vault %s não tem nenhum commit (instalação interrompida?). Se ele estiver "
+                "vazio, apague a pasta e rode o install.py de novo." % BRAIN_DIR
+            )
         _, remotes = git(BRAIN_DIR, "remote")
         if remotes:
             say(
@@ -327,18 +342,35 @@ def ensure_vault(dry):
     if dry:
         say("criaria o vault em %s (git local, sem remote)" % BRAIN_DIR)
         return
-    shutil.copytree(os.path.join(REPO, "vault-template"), BRAIN_DIR)
-    _, email = git(BRAIN_DIR, "config", "user.email")
+    # Built next to its final place and renamed only when complete: a failure never leaves a
+    # half vault that the next run would take for an existing one.
+    staging = BRAIN_DIR + ".tmp-" + STAMP
+    shutil.copytree(os.path.join(REPO, "vault-template"), staging)
+    _, email = git(staging, "config", "user.email")
     identity = [] if email else VAULT_IDENTITY
     for args in (
         ["init", "-q"],
         ["symbolic-ref", "HEAD", "refs/heads/main"],
         ["add", "-A"],
-        [*identity, "commit", "-q", "-m", "chore: start the work vault"],
+        # A global commit.gpgsign or a pre-commit hook must not stop a local-only vault.
+        [
+            *identity,
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "chore: start the work vault",
+        ],
     ):
-        rc, _ = git(BRAIN_DIR, *args)
+        rc, _ = git(staging, *args)
         if rc != 0:
-            raise SetupError("git %s falhou em %s" % (args[-1], BRAIN_DIR))
+            shutil.rmtree(staging, ignore_errors=True)
+            raise SetupError(
+                "git %s falhou ao criar o vault; nada foi deixado em %s" % (args[-1], BRAIN_DIR)
+            )
+    os.rename(staging, BRAIN_DIR)
     say("vault: criado em %s (git local, sem remote)" % BRAIN_DIR)
 
 
@@ -350,7 +382,8 @@ def parse(argv):
     parser.add_argument(
         "--with",
         dest="with_packs",
-        metavar="PACKS",
+        nargs="+",  # PowerShell 5.1 splits an unquoted `jira,docker` into two arguments
+        metavar="PACK",
         help="packs opcionais, separados por vírgula (ou 'none'): " + ", ".join(packs_available()),
     )
     parser.add_argument(
@@ -381,7 +414,14 @@ def main(argv=None):
         failures.append(
             "links do brain (veja acima; --force move as cópias divergentes para backup)"
         )
-    if write_json(SETTINGS, with_guard_and_setup_dir(merge(base, user)), dry, backup_old=True):
+    guard_ready = dry or os.path.isfile(GUARD)
+    if not guard_ready:
+        failures.append(
+            "hook secret_guard NÃO instalado (%s não existe porque os links falharam)" % GUARD
+        )
+    if write_json(
+        SETTINGS, with_guard_and_setup_dir(merge(base, user), guard_ready), dry, backup_old=True
+    ):
         say("settings.json: atualizado")
     if run_script("install_session_end_hook.py", dry=dry):
         failures.append("hook SessionEnd")
