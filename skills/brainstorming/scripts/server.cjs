@@ -129,11 +129,26 @@ function chmodOwnerOnly(file) {
   try { fs.chmodSync(file, 0o600); } catch (e) { /* best effort */ }
 }
 
+// A persisted key is reused only if this server could have written it: a regular file
+// owned by this user and readable by no one else. git checks files out 0644, so a key
+// shipped inside a cloned repo (.superpowers/brainstorm/.last-token) is ignored and a
+// fresh one generated: a known key would defeat the DNS-rebinding defense above.
+// Windows has no such bits and keeps the old behavior. (Change to superpowers 7.0.2.)
+function persistedByUs(file) {
+  if (process.platform === 'win32') return true;
+  try {
+    const st = fs.lstatSync(file);
+    return st.isFile() && st.uid === process.getuid() && (st.mode & 0o077) === 0;
+  } catch (e) {
+    return false;
+  }
+}
+
 function initialToken() {
   if (process.env.BRAINSTORM_TOKEN) {
     return { value: process.env.BRAINSTORM_TOKEN, source: 'env' };
   }
-  if (TOKEN_FILE) {
+  if (TOKEN_FILE && persistedByUs(TOKEN_FILE)) {
     try {
       const t = fs.readFileSync(TOKEN_FILE, 'utf-8').trim();
       if (/^[0-9a-f]{32,}$/i.test(t)) {

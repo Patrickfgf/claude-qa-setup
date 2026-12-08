@@ -127,7 +127,13 @@ if [[ -n "$PROJECT_DIR" ]]; then
   export BRAINSTORM_PORT_FILE="${PROJECT_DIR}/.superpowers/brainstorm/.last-port"
   export BRAINSTORM_TOKEN_FILE="${PROJECT_DIR}/.superpowers/brainstorm/.last-token"
 else
-  SESSION_DIR="/tmp/brainstorm-${SESSION_ID}"
+  # mktemp, not /tmp/brainstorm-<pid>-<epoch>: an unpredictable name, created 0700 and
+  # never an existing dir, so another local user cannot pre-create the session dir to
+  # read its content or plant a PID file. (Change to superpowers 7.0.2.)
+  if ! SESSION_DIR="$(mktemp -d /tmp/brainstorm-XXXXXXXXXX)"; then
+    echo "{\"error\": \"Cannot create a session directory under /tmp\"}"
+    exit 1
+  fi
 fi
 
 STATE_DIR="${SESSION_DIR}/state"

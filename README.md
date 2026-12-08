@@ -72,7 +72,11 @@ repo da empresa em que isso não caiba, diga onde salvar (por exemplo, no vault)
 O plugin superpowers tem mais skills (execução do plano com subagentes, TDD, depuração). Aqui
 vão só essas duas. Onde elas citam uma skill ausente, o texto diz o que fazer sem ela. O
 "companion visual" do brainstorming (mockups no navegador) precisa de **Node** e só escuta em
-`127.0.0.1`. Sem Node, o brainstorming funciona igual, só em texto.
+`127.0.0.1`. Sem Node, o brainstorming funciona igual, só em texto. A página do companion
+carrega um logo de `primeradiant.com` (o autor usa isso para contar uso). Para não sair nem esse
+pedido da máquina, ponha `"SUPERPOWERS_DISABLE_TELEMETRY": "1"` no `env` do `settings.json`.
+Duas correções de segurança deste repo ao companion estão em
+[`third_party/README.md`](third_party/README.md).
 
 ### Status line
 

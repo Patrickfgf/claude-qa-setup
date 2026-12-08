@@ -98,3 +98,33 @@ jobs:
           line="$(printf '%s' "$payload" | bash -c "$cmd")"
           printf '%s\n' "$line"
           case "$line" in *"claude-qa-setup"*"🍎 Opus 5.5"*"🧠 xhigh"*"📊 42.0%"*) ;; *) exit 1 ;; esac
+      - name: The brainstorming companion uses an unpredictable private session dir
+        working-directory: claude-qa-setup/skills/brainstorming/scripts
+        run: |
+          info="$(./start-server.sh --background)"
+          printf '%s\n' "$info"
+          session="$(printf '%s' "$info" | python3 -c 'import json,os,sys; print(os.path.dirname(json.load(sys.stdin)["state_dir"]))')"
+          case "$session" in /tmp/brainstorm-*) ;; *) exit 1 ;; esac
+          if printf '%s' "$session" | grep -Eq '^/tmp/brainstorm-[0-9]+-[0-9]+$'; then exit 1; fi
+          test "$(stat -c %a "$session")" = 700
+          ./stop-server.sh "$session"
+      - name: The brainstorming server never reuses a key it did not write
+        working-directory: claude-qa-setup/skills/brainstorming/scripts
+        run: |
+          serve() {  # start with token file $1, wait for the start line, stop
+            dir="$(mktemp -d)"
+            BRAINSTORM_DIR="$dir" BRAINSTORM_TOKEN_FILE="$1" BRAINSTORM_PORT_FILE="$1.port" \
+              BRAINSTORM_PORT=0 node server.cjs > "$dir/out" 2>&1 &
+            pid=$!
+            timeout 10 bash -c "until grep -q server-started '$dir/out'; do sleep 0.2; done"
+            kill "$pid"
+            wait "$pid" 2>/dev/null || true
+          }
+          known="$(printf 'a%.0s' $(seq 64))"
+          key="$(mktemp -d)/.last-token"
+          printf '%s' "$known" > "$key"; chmod 644 "$key"   # as git checks out a shipped file
+          serve "$key"
+          test "$(cat "$key")" != "$known"
+          printf '%s' "$known" > "$key"; chmod 600 "$key"   # as the server writes it
+          serve "$key"
+          test "$(cat "$key")" = "$known"
