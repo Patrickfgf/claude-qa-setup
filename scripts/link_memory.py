@@ -6,11 +6,11 @@ the vault folder itself: there is ONE physical copy of each project's memory, an
 vault's git (brain_sync.py) is the only channel between PCs.
 
 Why (2026-10-19): eight sync failures in ten weeks had one cause. The same memory
-travelled through two git channels (the project repo, where notes-app-ai kept it, and
-the vault), joined by memory_bridge.py copying file by file with the mtime as the only
+travelled through two git channels (a project repo that kept a copy of it, and the
+vault), joined by memory_bridge.py copying file by file with the mtime as the only
 arbiter. git rewrites mtimes, the copy never deleted, and every extra slug was one more
 writer. The last one: an import wrote memory identical to origin/main into the repo's
-working tree before the repo was pulled, and git refused the whole pull, CVs included.
+working tree before the repo was pulled, and git refused the whole pull.
 A link has no copy to go stale, no mtime to trust and no deletion to propagate.
 
 The name is stricter than memory_bridge.stable_name, because a link SHARES a folder where
