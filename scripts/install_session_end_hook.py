@@ -49,12 +49,28 @@ def already_installed(settings):
 
 
 def _installed_hook(settings):
-    """The SessionEnd hook entry (a dict inside settings) that runs session_end_log.py, or None."""
+    """The SessionEnd hook entry (a dict inside settings) that runs session_end_log.py, or None.
+    Entries of an unexpected shape are someone else's: skipped, never read as ours."""
     for group in (settings.get("hooks") or {}).get("SessionEnd") or []:
+        if not isinstance(group, dict):
+            continue
         for h in group.get("hooks") or []:
-            if "session_end_log.py" in (h.get("command") or ""):
+            if isinstance(h, dict) and "session_end_log.py" in str(h.get("command") or ""):
                 return h
     return None
+
+
+def atomic_write(path, text):
+    """Write text to path through a tmp file and os.replace, so a crash never leaves half a
+    file. A symlinked path is written through to its target (the link stays), and the old
+    file's permission bits are kept: a settings.json made 0600 stays 0600."""
+    path = os.path.realpath(path)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    if os.path.exists(path):
+        shutil.copymode(path, tmp)
+    os.replace(tmp, path)
 
 
 def _interpreter_is_gone(command):
@@ -69,42 +85,56 @@ def _interpreter_is_gone(command):
     return os.path.isabs(exe) and not os.path.isfile(exe)
 
 
+def add_hook(settings):
+    """Put the SessionEnd hook into settings (a dict, changed in place). Returns None when an
+    equivalent hook was already there, else a line saying what was done. install.py calls it
+    so the hook goes in the same write, and backup, as the rest of its settings."""
+    existing = _installed_hook(settings)
+    if existing is not None and not _interpreter_is_gone(existing.get("command") or ""):
+        return None
+    if existing is not None:
+        old = existing["command"]
+        existing["command"] = hook_command()  # in place: timeout, statusMessage and order kept
+        return "reparado: o hook apontava para um Python que não existe mais (%s)" % old
+    settings.setdefault("hooks", {}).setdefault("SessionEnd", []).append(
+        {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": hook_command(),
+                    "timeout": 30,
+                    "statusMessage": STATUS_MESSAGE,
+                }
+            ]
+        }
+    )
+    return "ok: hook SessionEnd instalado: %s" % hook_command()
+
+
 def main():
     if not os.path.isfile(HOOK_SCRIPT):
-        print("ERRO: %s não existe. Copie scripts/ do claude-code-setup para ~/.claude antes." % HOOK_SCRIPT)
+        print(
+            "ERRO: %s não existe. Copie scripts/ do claude-code-setup para ~/.claude antes."
+            % HOOK_SCRIPT
+        )
         return 1
     if os.path.isfile(SETTINGS):
         with open(SETTINGS, encoding="utf-8-sig") as fh:
             settings = json.load(fh)  # a broken settings.json stops here, untouched
     else:
         settings = {}
-    existing = _installed_hook(settings)
-    stale = existing is not None and _interpreter_is_gone(existing.get("command") or "")
-    if existing is not None and not stale:
-        print("ok: o hook SessionEnd já está instalado: %s" % existing.get("command"))
+    done = add_hook(settings)
+    if done is None:
+        print("ok: o hook SessionEnd já está instalado: %s" % already_installed(settings))
         return 0
     if os.path.isfile(SETTINGS):
         backup = SETTINGS + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S")
         shutil.copy2(SETTINGS, backup)
         print("backup: %s" % backup)
-    if stale and existing is not None:
-        old = existing["command"]
-        existing["command"] = hook_command()  # in place: timeout, statusMessage and order kept
-        print("reparado: o hook apontava para um Python que não existe mais (%s)" % old)
-    else:
-        hooks = settings.setdefault("hooks", {})
-        hooks.setdefault("SessionEnd", []).append({"hooks": [{
-            "type": "command",
-            "command": hook_command(),
-            "timeout": 30,
-            "statusMessage": STATUS_MESSAGE,
-        }]})
+    if done.startswith("reparado"):
+        print(done)
     os.makedirs(CLAUDE_DIR, exist_ok=True)
-    tmp = SETTINGS + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(settings, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, SETTINGS)  # atomic: a crash mid-write never leaves half a settings.json
+    atomic_write(SETTINGS, json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
     print("ok: hook SessionEnd instalado: %s" % hook_command())
     return 0
 

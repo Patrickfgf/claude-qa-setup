@@ -48,8 +48,9 @@ PYBIN="$(for c in python3 python py; do command -v "$c" >/dev/null 2>&1 && "$c" 
 `~/claude-code-setup`), então o que roda é aquele checkout. Limpo e atrás, ele avança
 (fast-forward) para o que foi publicado no repo; com mudança local não commitada ou não
 enviada, só avisa (`setup: AVISO ...`). Ele nunca faz push do repo de setup.
-Skills, agentes e rules **copiados** pelo instalador não mudam com o fast-forward: se o
-`setup-sync` avançou, sugira ao usuário rodar `python install.py` de novo no repo.
+As skills `brainstorming` e `writing-plans` são **copiadas** pelo instalador e não mudam com
+o fast-forward: se o `setup-sync` avançou, sugira ao usuário rodar `python3 install.py` de
+novo no repo. A status line (`scripts/statusline.py`) vem pelo link e já fica atualizada.
 
 O script commita tudo o que houver de local antes do pull, inclusive edição feita direto
 no Obsidian e auto-logs de sessões anteriores. Com a árvore limpa o git faz merge em vez

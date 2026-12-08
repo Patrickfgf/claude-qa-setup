@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
-"""install.py — install this Claude Code setup into ~/.claude and create the work vault.
+"""install.py — put the session-log flow, two planning skills and the status line into ~/.claude.
+
+Made for a work notebook whose Claude account comes with skills and settings of its own:
+nothing this installer did not put there is ever replaced or removed.
 
 In order, and only after every check passed (nothing is written before that):
-  1. copies skills/, agents/, commands/, rules/ and config/CLAUDE.md into ~/.claude, plus
-     the optional packs chosen with --with. A file you edited there, or one that was there
-     before, goes to ~/.claude/backups/install-<stamp>/ before it is replaced; a file this
-     installer put there and the repo no longer has is removed.
+  1. copies the skills brainstorming and writing-plans into ~/.claude/skills. A skill is
+     skipped, untouched, when ~/.claude/skills has a folder of that name this installer did
+     not create, or when the account (skills/synced) or the organization (/etc/claude-code)
+     has a skill of that name; in that last case a copy installed here before is removed,
+     so the account's skill keeps its name. A file this installer put there and you edited
+     goes to ~/.claude/backups/install-<stamp>/ before it is replaced.
   2. links ~/.claude/scripts, skills/resume and skills/end-session INTO this repo
-     (scripts/link_sync_stack.py): the brain stack runs from the checkout, so a `git pull`
-     here updates it.
-  3. merges config/settings.base.json into ~/.claude/settings.json (your values win, lists
-     are joined), sets env.BRAIN_SETUP_DIR to this repo and adds the secret_guard
-     PreToolUse hook; then adds the SessionEnd hook (scripts/install_session_end_hook.py).
-  4. creates ~/obsidian-brain as a LOCAL git repo with no remote. An existing vault is never
-     changed; if it has a remote, you are warned.
+     (scripts/link_sync_stack.py, same rules): they run from the checkout, so a `git pull`
+     here, or /resume, updates them.
+  3. in ~/.claude/settings.json, and nothing else there, in one write: env.BRAIN_SETUP_DIR,
+     env.BRAIN_LOCAL_ONLY=1 (brain_sync then never fetches or pushes the vault), the
+     statusLine (only when there is none, or it is this setup's) and the SessionEnd hook
+     (same rule as scripts/install_session_end_hook.py). The old file is kept next to it,
+     with its permission bits; a symlinked settings.json stays a link.
+  4. creates ~/obsidian-brain as a LOCAL git repo with no remote, with the commit settings
+     later syncs need in its own config. An existing vault is never changed; if it has a
+     remote, you are warned (and BRAIN_LOCAL_ONLY keeps the sync from using it).
 
-The vendored items are copies, not links, so nothing changed in ~/.claude flows back into
-this public repo by accident. Only the brain stack is linked.
-
-Usage:  python install.py [--with PACK [PACK...] | --with none] [--dry-run] [--force]
-        (on Windows: py -3 install.py). Packs are the folders of optional/. Without --with,
-        the packs of the previous install are kept. --force is passed to the linker.
-Env overrides (for testing): CLAUDE_DIR, BRAIN_DIR.
+Usage:  python3 install.py [--dry-run]
+Env overrides (for testing): CLAUDE_DIR, BRAIN_DIR, CLAUDE_MANAGED_SKILLS_DIR.
 """
 
 import argparse
@@ -34,25 +37,35 @@ import sys
 from datetime import datetime
 
 REPO = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+# The same rules as the linker and as the stand-alone hook installer.
+from install_session_end_hook import (  # noqa: E402  # pyright: ignore[reportMissingImports]
+    HOOK_SCRIPT,
+    add_hook,
+    atomic_write,
+)
+from link_sync_stack import (  # noqa: E402  # pyright: ignore[reportMissingImports]
+    is_link,
+    org_skill_names,
+)
+
 HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.environ.get("CLAUDE_DIR") or os.path.join(HOME, ".claude")
 BRAIN_DIR = os.environ.get("BRAIN_DIR") or os.path.join(HOME, "obsidian-brain")
 SETTINGS = os.path.join(CLAUDE_DIR, "settings.json")
 MANIFEST = os.path.join(CLAUDE_DIR, ".claude-qa-setup.json")
-BASE_SETTINGS = os.path.join(REPO, "config", "settings.base.json")
 STAMP = datetime.now().strftime("%Y%m%d-%H%M%S")
 BACKUP_DIR = os.path.join(CLAUDE_DIR, "backups", "install-" + STAMP)
-GUARD = os.path.join(CLAUDE_DIR, "scripts", "secret_guard.py")
-COPIED = ("skills", "agents", "commands", "rules")
-LINKED = ("skills/resume", "skills/end-session")  # installed by link_sync_stack.py
+STATUS_SCRIPT = os.path.join(CLAUDE_DIR, "scripts", "statusline.py")
+STATUS_REFRESH_S = 10  # the line also refreshes while idle, so the git counts stay current
+LINKED_SKILLS = ("resume", "end-session")  # installed by link_sync_stack.py
 SKIPPED_DIRS = {"__pycache__", ".pytest_cache"}
-VAULT_IDENTITY = ["-c", "user.name=obsidian-brain", "-c", "user.email=brain@localhost"]
+VAULT_IDENTITY = (("user.name", "obsidian-brain"), ("user.email", "brain@localhost"))
 NEXT_STEPS = """
-Próximos passos (opcionais; confirme antes com a TI o que a empresa permite):
-  - Reinicie o Claude Code para carregar skills, agents, rules e hooks.
-  - MCP DuckDB, para consultar CSV/Parquet local com SQL (precisa do uv):
-      claude mcp add --scope user duckdb -- uvx --python 3.12 mcp-server-motherduck --db-path :memory: --read-write
-  - Plugins (comando /plugin): veja a seção "Plugins" do README.
+Próximos passos:
+  - Feche e abra o Claude Code (no VS Code: Developer: Reload Window) para carregar as skills,
+    o hook e a status line.
+  - /resume no começo e /end-session no fim de cada sessão de trabalho.
 """
 
 
@@ -67,15 +80,6 @@ def say(msg):
 # ------------------------------------------------------------------ checks (no writes)
 
 
-def packs_available():
-    root = os.path.join(REPO, "optional")
-    return (
-        sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))
-        if os.path.isdir(root)
-        else []
-    )
-
-
 def read_json(path, what):
     if not os.path.isfile(path):
         return None
@@ -88,44 +92,45 @@ def read_json(path, what):
         )
 
 
-def choose_packs(option, manifest):
-    available = packs_available()
-    if option is None:
-        kept = [p for p in manifest.get("packs", []) if p in available]
-        return kept
-    chosen = [p.strip() for word in option for p in word.split(",") if p.strip()]
-    if [p.lower() for p in chosen] == ["none"]:
-        return []
-    unknown = [p for p in chosen if p not in available]
-    if unknown:
-        raise SetupError(
-            "pack desconhecido: %s. Disponíveis: %s" % (", ".join(unknown), ", ".join(available))
-        )
-    return chosen
+def settings_shape_ok(user):
+    """The parts of settings.json this installer reads or writes have the shape Claude Code
+    documents. Checked before any write: a shape it cannot read stops the run untouched,
+    instead of crashing halfway with the skills copied and no manifest."""
+    if not isinstance(user, dict) or not isinstance(user.get("env", {}), dict):
+        return False
+    hooks = user.get("hooks", {})
+    if not isinstance(hooks, dict) or not isinstance(hooks.get("SessionEnd", []), list):
+        return False
+    for group in hooks.get("SessionEnd", []):
+        if not isinstance(group, dict) or not isinstance(group.get("hooks", []), list):
+            return False
+        if not all(isinstance(h, dict) for h in group.get("hooks", [])):
+            return False
+    return True
 
 
-def preflight(args):
-    """Everything that can fail before a write: (packs, base settings, user settings, manifest)."""
+def preflight():
+    """Everything that can fail before a write: (user settings, manifest)."""
     if sys.version_info < (3, 8):
         raise SetupError("precisa de Python 3.8 ou mais novo")
     if shutil.which("git") is None:
         raise SetupError("git não encontrado no PATH")
-    base = read_json(BASE_SETTINGS, "config/settings.base.json") or {}
     user = read_json(SETTINGS, "settings.json")
     user = {} if user is None else user
-    if not isinstance(user, dict) or not isinstance(base, dict):
+    if not settings_shape_ok(user):
         raise SetupError(
-            "%s precisa ser um objeto JSON ({...}). Corrija e rode de novo." % SETTINGS
+            "%s precisa ser um objeto JSON ({...}), com env e hooks objetos e hooks.SessionEnd "
+            'uma lista de {"hooks": [{...}]}. Corrija e rode de novo.' % SETTINGS
         )
     try:
         manifest = read_json(MANIFEST, "manifesto do instalador") or {}
     except SetupError as exc:
         say("AVISO: %s Sigo como instalação nova." % exc)
         manifest = {}
-    return choose_packs(args.with_packs, manifest), base, user, manifest
+    return user, manifest
 
 
-# ------------------------------------------------------------------ 1. copied items
+# ------------------------------------------------------------------ 1. copied skills
 
 
 def walk(root, prefix):
@@ -140,15 +145,13 @@ def walk(root, prefix):
     return found
 
 
-def wanted(packs):
-    files = {}
-    for base in [REPO] + [os.path.join(REPO, "optional", p) for p in packs]:
-        for top in COPIED:
-            for rel, src in walk(os.path.join(base, top), top).items():
-                if not any(rel.startswith(link + "/") for link in LINKED):
-                    files[rel] = src
-    files["CLAUDE.md"] = os.path.join(REPO, "config", "CLAUDE.md")
-    return files
+def own_skills():
+    root = os.path.join(REPO, "skills")
+    return sorted(
+        d
+        for d in os.listdir(root)
+        if os.path.isdir(os.path.join(root, d)) and d not in LINKED_SKILLS
+    )
 
 
 def sha(path):
@@ -164,10 +167,24 @@ def dest_of(rel):
 
 
 def inside_claude_dir(dest):
-    """False when dest would land outside ~/.claude, e.g. through the junction of a linked skill."""
+    """False when dest would land outside ~/.claude, e.g. through the link of a linked skill."""
     root = os.path.realpath(CLAUDE_DIR)
     parent = os.path.realpath(os.path.dirname(dest))
     return parent == root or parent.startswith(root + os.sep)
+
+
+def skill_conflict(name, previous, org):
+    """(kind, why) when skill `name` must not be installed, else None. kind 'org': the account
+    or the organization has a skill of that name; 'theirs': the folder is someone else's."""
+    if name in org:
+        return "org", "a conta ou a organização já tem uma skill '%s'" % name
+    dest = dest_of("skills/" + name)
+    if is_link(dest) or (os.path.exists(dest) and not os.path.isdir(dest)):
+        return "theirs", "%s já existe e não foi este instalador que pôs" % dest
+    present = walk(dest, "skills/" + name) if os.path.isdir(dest) else {}
+    if present and not any(rel in previous for rel in present):
+        return "theirs", "%s já existe e não foi este instalador que pôs" % dest
+    return None
 
 
 def backup(dest, rel, dry):
@@ -204,11 +221,33 @@ def copy_files(files, previous, dry):
     return installed, counts
 
 
-def remove_dropped(files, previous, dry):
-    """Remove what a previous install put here and is no longer wanted; returns the count."""
+def install_skills(previous, dry):
+    """Copy the skills that may be installed; returns (wanted files, installed, counts,
+    skipped skills, prefixes that are someone else's and must not be touched)."""
+    org = org_skill_names(CLAUDE_DIR)
+    files, skipped, theirs = {}, [], []
+    for name in own_skills():
+        conflict = skill_conflict(name, previous, org)
+        if conflict:
+            kind, why = conflict
+            say("pulado: skill %s (%s); não mexi nela." % (name, why))
+            skipped.append(name)
+            if kind == "theirs":
+                theirs.append("skills/%s/" % name)
+            continue
+        files.update(walk(os.path.join(REPO, "skills", name), "skills/" + name))
+    installed, counts = copy_files(files, previous, dry)
+    return files, installed, counts, skipped, theirs
+
+
+def remove_dropped(files, previous, dry, theirs):
+    """Remove what a previous install put here and is no longer wanted; returns the count.
+    Never under a folder that is someone else's (`theirs`)."""
     removed = 0
     for rel in sorted(set(previous) - set(files)):
         dest = dest_of(rel)
+        if any(rel.startswith(p) for p in theirs):
+            continue
         if not os.path.isfile(dest) or not inside_claude_dir(dest):
             continue
         if sha(dest) != previous[rel]:
@@ -245,42 +284,49 @@ def run_script(name, *extra, dry):
     return subprocess.run(cmd, env=env).returncode
 
 
-def merge(ours, theirs):
-    """theirs is the user's settings: their scalars win, lists are joined, dicts merge."""
-    if isinstance(ours, dict) and isinstance(theirs, dict):
-        return {**ours, **{k: merge(ours[k], v) if k in ours else v for k, v in theirs.items()}}
-    if isinstance(ours, list) and isinstance(theirs, list):
-        return theirs + [x for x in ours if x not in theirs]
-    return theirs
+def status_command():
+    """Absolute paths: the interpreter that ran the installer is the one known to exist, and
+    a status line runs where PATH may lack what an interactive shell adds to it."""
+    return '"%s" "%s"' % (sys.executable, STATUS_SCRIPT)
 
 
-def interpreter_is_gone(command):
-    """Same rule as install_session_end_hook.py: an absolute interpreter path that vanished."""
-    command = command.strip()
-    exe = command[1:].split('"', 1)[0] if command.startswith('"') else command.split(" ", 1)[0]
-    return os.path.isabs(exe) and not os.path.isfile(exe)
-
-
-def with_guard_and_setup_dir(cfg, add_guard=True):
-    """A copy of cfg pointing env.BRAIN_SETUP_DIR here, with the secret_guard hook added once.
-    add_guard=False when the guard script is missing: `python missing.py` exits 2, which a
-    PreToolUse hook reads as BLOCK, so the hook would stop every Bash command."""
+def configured(cfg, links_ready):
+    """(copy of the user's settings with what this setup needs, notes, failures). Only
+    env.BRAIN_SETUP_DIR, env.BRAIN_LOCAL_ONLY, statusLine and the SessionEnd hook change, in
+    one write. Neither the status line nor the hook is pointed at a script the links failed
+    to put in place."""
     cfg = json.loads(json.dumps(cfg))
-    cfg.setdefault("env", {})["BRAIN_SETUP_DIR"] = REPO
-    if not add_guard:
-        return cfg
-    command = '"%s" "%s"' % (sys.executable, GUARD)
-    groups = cfg.setdefault("hooks", {}).setdefault("PreToolUse", [])
-    for group in groups:
-        for hook in group.get("hooks") or []:
-            if "secret_guard.py" in (hook.get("command") or ""):
-                if interpreter_is_gone(hook["command"]):
-                    hook["command"] = command
-                return cfg
-    groups.append(
-        {"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 30}]}
-    )
-    return cfg
+    notes, failures = [], []
+    env = cfg.setdefault("env", {})
+    env["BRAIN_SETUP_DIR"] = REPO
+    env["BRAIN_LOCAL_ONLY"] = "1"  # brain_sync never fetches or pushes the work vault
+    if links_ready:
+        done = add_hook(cfg)
+        if done:
+            say(done)
+    else:
+        failures.append("hook SessionEnd NÃO instalado (%s não existe)" % HOOK_SCRIPT)
+    current = cfg.get("statusLine")
+    if isinstance(current, dict) and STATUS_SCRIPT in str(current.get("command", "")):
+        # ours, from an earlier install: only the interpreter path may have changed
+        cfg["statusLine"] = dict(current, command=status_command())
+    elif current is not None:
+        notes.append(
+            "statusLine: já havia uma no settings.json e ela ficou. Para usar a deste setup, "
+            "troque o command por: %s" % status_command()
+        )
+    elif not links_ready:
+        failures.append(
+            "statusLine NÃO configurada (%s não existe: os links falharam)" % STATUS_SCRIPT
+        )
+    else:
+        cfg["statusLine"] = {
+            "type": "command",
+            "command": status_command(),
+            "padding": 0,
+            "refreshInterval": STATUS_REFRESH_S,
+        }
+    return cfg, notes, failures
 
 
 def write_json(path, data, dry, backup_old=False):
@@ -298,10 +344,7 @@ def write_json(path, data, dry, backup_old=False):
     if old is not None and backup_old:
         shutil.copy2(path, path + ".bak-" + STAMP)
         say("backup: %s.bak-%s" % (path, STAMP))
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    os.replace(tmp, path)  # atomic: a crash mid-write never leaves half a file
+    atomic_write(path, text)  # keeps the file's mode, and a symlink to it
     return True
 
 
@@ -316,6 +359,8 @@ def git(cwd, *args):
 
 
 def ensure_vault(dry):
+    if os.path.lexists(BRAIN_DIR) and not os.path.isdir(BRAIN_DIR):
+        raise SetupError("%s existe e não é uma pasta; não mexi nele" % BRAIN_DIR)
     if os.path.isdir(BRAIN_DIR):
         if not os.path.isdir(os.path.join(BRAIN_DIR, ".git")):
             say(
@@ -332,9 +377,10 @@ def ensure_vault(dry):
         _, remotes = git(BRAIN_DIR, "remote")
         if remotes:
             say(
-                "AVISO: o vault %s tem remote (%s). Este setup assume vault só local, para dados da "
-                "empresa não saírem da máquina. Não mexi nele."
-                % (BRAIN_DIR, remotes.replace("\n", ", "))
+                "AVISO: o vault %s tem remote (%s). Não mexi nele, e o sync não busca nem envia "
+                "nada (BRAIN_LOCAL_ONLY=1), para dados da empresa não saírem da máquina. Para "
+                'tirar o aviso: git -C "%s" remote remove origin'
+                % (BRAIN_DIR, remotes.replace("\n", ", "), BRAIN_DIR)
             )
         else:
             say("vault: %s já existe (git local, sem remote)" % BRAIN_DIR)
@@ -346,31 +392,32 @@ def ensure_vault(dry):
     # half vault that the next run would take for an existing one.
     staging = BRAIN_DIR + ".tmp-" + STAMP
     shutil.copytree(os.path.join(REPO, "vault-template"), staging)
+    # Written to the vault's OWN config, so every later commit (brain_sync, at each session
+    # end) works too: a global commit.gpgsign must not stop a local-only vault, and a
+    # notebook without a global git identity must still be able to commit to it.
+    local_config = [("commit.gpgsign", "false")]
+    _, name = git(staging, "config", "user.name")
     _, email = git(staging, "config", "user.email")
-    identity = [] if email else VAULT_IDENTITY
+    if not (name and email):
+        local_config += list(VAULT_IDENTITY)
     for args in (
         ["init", "-q"],
         ["symbolic-ref", "HEAD", "refs/heads/main"],
+        *(["config", key, value] for key, value in local_config),
         ["add", "-A"],
-        # A global commit.gpgsign or a pre-commit hook must not stop a local-only vault.
-        [
-            *identity,
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "--no-verify",
-            "-m",
-            "chore: start the work vault",
-        ],
+        ["commit", "-q", "--no-verify", "-m", "chore: start the work vault"],
     ):
         rc, _ = git(staging, *args)
         if rc != 0:
             shutil.rmtree(staging, ignore_errors=True)
             raise SetupError(
-                "git %s falhou ao criar o vault; nada foi deixado em %s" % (args[-1], BRAIN_DIR)
+                "git %s falhou ao criar o vault; nada foi deixado em %s" % (args[0], BRAIN_DIR)
             )
-    os.rename(staging, BRAIN_DIR)
+    try:
+        os.rename(staging, BRAIN_DIR)
+    except OSError as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise SetupError("não consegui criar o vault em %s (%s)" % (BRAIN_DIR, exc)) from exc
     say("vault: criado em %s (git local, sem remote)" % BRAIN_DIR)
 
 
@@ -378,59 +425,49 @@ def ensure_vault(dry):
 
 
 def parse(argv):
-    parser = argparse.ArgumentParser(description="Instala este setup do Claude Code em ~/.claude.")
-    parser.add_argument(
-        "--with",
-        dest="with_packs",
-        nargs="+",  # PowerShell 5.1 splits an unquoted `jira,docker` into two arguments
-        metavar="PACK",
-        help="packs opcionais, separados por vírgula (ou 'none'): " + ", ".join(packs_available()),
+    parser = argparse.ArgumentParser(
+        description="Instala o fluxo do Obsidian, as skills brainstorming e writing-plans e a "
+        "status line em ~/.claude."
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="mostra o que faria, sem escrever nada"
     )
-    parser.add_argument("--force", action="store_true", help="repassado ao link_sync_stack.py")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse(argv)
     try:
-        packs, base, user, manifest = preflight(args)
+        user, manifest = preflight()
     except SetupError as exc:
         say("ERRO: %s" % exc)
         return 2
     dry = args.dry_run
-    say(
-        "instalando %s em %s%s; packs: %s"
-        % (REPO, CLAUDE_DIR, " (dry-run)" if dry else "", ", ".join(packs) or "nenhum")
-    )
-    files = wanted(packs)
-    installed, counts = copy_files(files, manifest.get("files", {}), dry)
-    counts["removidos"] = remove_dropped(files, manifest.get("files", {}), dry)
-    say("itens: " + ", ".join("%d %s" % (n, k) for k, n in counts.items()))
+    say("instalando %s em %s%s" % (REPO, CLAUDE_DIR, " (dry-run)" if dry else ""))
+    previous = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+    files, installed, counts, skipped, theirs = install_skills(previous, dry)
+    counts["removidos"] = remove_dropped(files, previous, dry, theirs)
+    if not dry:
+        # Now, not at the end: if a later step fails, the next run still knows these copies
+        # are ours (without the manifest it would take them for someone else's and skip them).
+        write_json(MANIFEST, {"repo": REPO, "files": installed}, dry)
+    say("skills copiadas: " + ", ".join("%d %s" % (n, k) for k, n in counts.items()))
     failures = []
-    if run_script("link_sync_stack.py", *(["--force"] if args.force else []), dry=dry):
-        failures.append(
-            "links do brain (veja acima; --force move as cópias divergentes para backup)"
-        )
-    guard_ready = dry or os.path.isfile(GUARD)
-    if not guard_ready:
-        failures.append(
-            "hook secret_guard NÃO instalado (%s não existe porque os links falharam)" % GUARD
-        )
-    if write_json(
-        SETTINGS, with_guard_and_setup_dir(merge(base, user), guard_ready), dry, backup_old=True
-    ):
+    if run_script("link_sync_stack.py", dry=dry):
+        failures.append("links do fluxo do Obsidian (veja acima)")
+    links_ready = dry or (os.path.isfile(STATUS_SCRIPT) and os.path.isfile(HOOK_SCRIPT))
+    cfg, notes, not_configured = configured(user, links_ready)
+    failures.extend(not_configured)
+    if write_json(SETTINGS, cfg, dry, backup_old=True):
         say("settings.json: atualizado")
-    if run_script("install_session_end_hook.py", dry=dry):
-        failures.append("hook SessionEnd")
     try:
         ensure_vault(dry)
     except SetupError as exc:
         failures.append(str(exc))
-    if not dry:
-        write_json(MANIFEST, {"repo": REPO, "packs": packs, "files": installed}, dry)
+    for note in notes:
+        say("AVISO: " + note)
+    if skipped:
+        say("AVISO: skills puladas, intactas: %s (veja acima por quê)" % ", ".join(skipped))
     say(NEXT_STEPS)
     if failures:
         say("TERMINOU COM PROBLEMAS: " + "; ".join(failures))
