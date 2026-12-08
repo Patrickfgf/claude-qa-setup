@@ -619,6 +619,14 @@ def sync(project=None, date=None, background=False):
         say("%s não é repo git, pulando" % BRAIN_DIR)
         return
     has_remote = git("remote", "get-url", "origin")[0] == 0
+    if has_remote and os.environ.get("BRAIN_LOCAL_ONLY") == "1":
+        # Set by install.py on the work notebook: its logs and memory never leave the disk,
+        # even when a vault cloned from elsewhere arrives with a remote.
+        say(
+            "AVISO: o vault tem remote 'origin', mas BRAIN_LOCAL_ONLY=1: nada foi buscado nem "
+            'enviado. Para tirar o aviso: git -C "%s" remote remove origin' % BRAIN_DIR
+        )
+        has_remote = False
     lock = acquire_lock()
     if not lock:
         say(

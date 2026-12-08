@@ -76,6 +76,7 @@ def sync(vault, *args, host=None, **env):
         BRAIN_SYNC_TIMEOUT="20",
         BRAIN_SYNC_LOG=str(vault.parent / "bg.log"),
     )
+    e.pop("BRAIN_LOCAL_ONLY", None)  # set in a work-notebook session; a test opts in itself
     e.update(env)
     p = subprocess.run(
         [sys.executable, str(SYNC), "sync", *args],
@@ -1033,3 +1034,26 @@ def test_without_the_env_var_the_setup_is_the_checkout_the_script_runs_from(tmp_
 
     assert "atualizado" in p.stdout, p.stdout + p.stderr
     assert (mine / "scripts" / "extra.py").exists()
+
+
+# ------------------------------------------------------------------ work notebook: local only
+
+
+def test_local_only_never_fetches_or_pushes_a_vault_that_has_a_remote(world):
+    """install.py sets BRAIN_LOCAL_ONLY=1 on the work notebook: a vault that arrives there with
+    a remote (cloned from a personal PC) must not send the company's logs to it."""
+    before = git(world.remote, "rev-parse", "main")
+    write(world.a, "logs/p/%s.md" % TODAY, "log da empresa\n")
+    write(world.b, "logs/p/outro.md", "do outro PC\n")
+    git(world.b, "add", "-A")
+    git(world.b, "commit", "-q", "-m", "outro PC")
+    git(world.b, "push", "-q", "origin", "main")
+    published = git(world.remote, "rev-parse", "main")
+
+    out = sync(world.a, BRAIN_LOCAL_ONLY="1")
+
+    assert "BRAIN_LOCAL_ONLY" in out, out
+    assert git(world.remote, "rev-parse", "main") == published != before  # nothing pushed
+    assert git(world.a, "log", "-1", "--format=%s") != "seed"  # committed locally
+    assert clean(world.a)
+    assert not (world.a / "logs" / "p" / "outro.md").exists()  # nothing fetched or merged
