@@ -108,7 +108,7 @@ jobs:
           if printf '%s' "$session" | grep -Eq '^/tmp/brainstorm-[0-9]+-[0-9]+$'; then exit 1; fi
           test "$(stat -c %a "$session")" = 700
           ./stop-server.sh "$session"
-      - name: The brainstorming server never reuses a key it did not write
+      - name: The brainstorming server never reuses a key from a file
         working-directory: claude-qa-setup/skills/brainstorming/scripts
         run: |
           serve() {  # start with token file $1, wait for the start line, stop
@@ -125,6 +125,6 @@ jobs:
           printf '%s' "$known" > "$key"; chmod 644 "$key"   # as git checks out a shipped file
           serve "$key"
           test "$(cat "$key")" != "$known"
-          printf '%s' "$known" > "$key"; chmod 600 "$key"   # as the server writes it
+          printf '%s' "$known" > "$key"; chmod 600 "$key"   # owner-only (umask 077, a tarball)
           serve "$key"
-          test "$(cat "$key")" = "$known"
+          test "$(cat "$key")" != "$known"

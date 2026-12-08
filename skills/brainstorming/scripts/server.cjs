@@ -118,8 +118,8 @@ let ownerPid = process.env.BRAINSTORM_OWNER_PID ? Number(process.env.BRAINSTORM_
 // remote binds — and defeats DNS rebinding — where a Host/Origin allowlist
 // cannot. It rides the served URL as ?key= and is mirrored into a cookie on
 // first load so same-origin subresources and the WebSocket carry it for free.
-// Persisted alongside the port (BRAINSTORM_TOKEN_FILE) so a restart keeps the
-// same key and an already-open tab's cookie still validates.
+// Written alongside the port (BRAINSTORM_TOKEN_FILE), owner-only, but never read
+// back: see initialToken.
 const TOKEN_FILE = process.env.BRAINSTORM_TOKEN_FILE || null;
 function generateToken() {
   return crypto.randomBytes(32).toString('hex');
@@ -129,33 +129,14 @@ function chmodOwnerOnly(file) {
   try { fs.chmodSync(file, 0o600); } catch (e) { /* best effort */ }
 }
 
-// A persisted key is reused only if this server could have written it: a regular file
-// owned by this user and readable by no one else. git checks files out 0644, so a key
-// shipped inside a cloned repo (.superpowers/brainstorm/.last-token) is ignored and a
-// fresh one generated: a known key would defeat the DNS-rebinding defense above.
-// Windows has no such bits and keeps the old behavior. (Change to superpowers 7.0.2.)
-function persistedByUs(file) {
-  if (process.platform === 'win32') return true;
-  try {
-    const st = fs.lstatSync(file);
-    return st.isFile() && st.uid === process.getuid() && (st.mode & 0o077) === 0;
-  } catch (e) {
-    return false;
-  }
-}
-
+// The key is never read back from TOKEN_FILE. That file sits inside the project
+// (.superpowers/brainstorm/.last-token), so a cloned repo or an unpacked archive can
+// ship one, with any owner or mode the checkout gives it, and a key known to a web
+// page defeats the DNS-rebinding defense above. Each start makes a fresh key; after a
+// restart, open the new URL the server prints. (Change to superpowers 7.0.2.)
 function initialToken() {
   if (process.env.BRAINSTORM_TOKEN) {
     return { value: process.env.BRAINSTORM_TOKEN, source: 'env' };
-  }
-  if (TOKEN_FILE && persistedByUs(TOKEN_FILE)) {
-    try {
-      const t = fs.readFileSync(TOKEN_FILE, 'utf-8').trim();
-      if (/^[0-9a-f]{32,}$/i.test(t)) {
-        chmodOwnerOnly(TOKEN_FILE);
-        return { value: t, source: 'file' };
-      }
-    } catch (e) { /* no prior token recorded */ }
   }
   return { value: generateToken(), source: 'generated' };
 }

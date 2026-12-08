@@ -18,10 +18,11 @@ Duas correções de segurança no companion visual do brainstorming, num commit 
 - `scripts/start-server.sh`: sem `--project-dir`, a pasta da sessão era
   `/tmp/brainstorm-<pid>-<epoch>`, um nome previsível que outro usuário local podia criar antes
   (e ler o conteúdo da sessão ou plantar o arquivo de PID). Agora vem de `mktemp -d`.
-- `scripts/server.cjs`: a chave da sessão salva em `.superpowers/brainstorm/.last-token` só é
-  reaproveitada se o arquivo for do usuário e tiver modo 0600, como o servidor o grava. Uma
-  chave que venha dentro de um repo clonado (0644) é ignorada; uma chave conhecida anularia a
-  defesa contra DNS rebinding.
+- `scripts/server.cjs`: a chave da sessão não é mais relida de
+  `.superpowers/brainstorm/.last-token`. Esse arquivo fica dentro do projeto, então um repo
+  clonado ou um arquivo compactado pode trazer um, e uma chave conhecida por uma página web
+  anula a defesa contra DNS rebinding. Cada início gera uma chave nova; depois de reiniciar o
+  servidor, abra a URL nova que ele imprime.
 
 Escritos para este setup: `install.py`, `scripts/`, `tests/`, `vault-template/` e as skills
 `resume` e `end-session`.
