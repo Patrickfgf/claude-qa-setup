@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: [main, "feat/**", "fix/**"]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -40,7 +40,8 @@ jobs:
           python -m pytest -q tests/
 
   install-ubuntu:
-    # A real install into the runner's own home, as on a fresh Ubuntu notebook.
+    # A real install into the runner's own home, as on a fresh Ubuntu notebook whose
+    # account already synced a skill of its own.
     name: install.py end to end (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -56,40 +57,44 @@ jobs:
           python3 claude-qa-setup/install.py --dry-run
           test ! -e ~/.claude/settings.json
           test ! -e ~/obsidian-brain
+      - name: A skill the account synced before the install
+        run: |
+          mkdir -p ~/.claude/skills/synced/bucket-1/company-skill
+          printf -- '---\nname: company-skill\n---\n\nfrom the account\n' \
+            > ~/.claude/skills/synced/bucket-1/company-skill/SKILL.md
+          sha256sum ~/.claude/skills/synced/bucket-1/company-skill/SKILL.md > /tmp/synced.sha
       - name: Install, then install again (idempotent)
         run: |
           python3 claude-qa-setup/install.py
           python3 claude-qa-setup/install.py
-      - name: Links, settings and vault are in place
+      - name: Skills, links, settings and vault are in place
         run: |
           test -L ~/.claude/scripts
           test -L ~/.claude/skills/resume
           test -L ~/.claude/skills/end-session
-          test -f ~/.claude/CLAUDE.md
+          test -f ~/.claude/skills/brainstorming/SKILL.md
+          test -x ~/.claude/skills/brainstorming/scripts/start-server.sh
+          test -f ~/.claude/skills/writing-plans/SKILL.md
+          sha256sum -c /tmp/synced.sha
+          test "$(ls ~/.claude/skills/synced/bucket-1)" = company-skill
           python3 - <<'EOF'
           import json, os
           cfg = json.load(open(os.path.expanduser("~/.claude/settings.json"), encoding="utf-8"))
-          pre = [h["command"] for g in cfg["hooks"]["PreToolUse"] for h in g["hooks"]]
+          assert set(cfg) == {"env", "statusLine", "hooks"}, sorted(cfg)
+          assert set(cfg["hooks"]) == {"SessionEnd"}, cfg["hooks"]
           end = [h["command"] for g in cfg["hooks"]["SessionEnd"] for h in g["hooks"]]
-          assert sum("secret_guard.py" in c for c in pre) == 1, pre
-          assert end, cfg["hooks"]
+          assert len(end) == 1 and "session_end_log.py" in end[0], end
           assert cfg["env"]["BRAIN_SETUP_DIR"].endswith("claude-qa-setup"), cfg["env"]
+          assert cfg["env"]["BRAIN_LOCAL_ONLY"] == "1", cfg["env"]
+          assert "statusline.py" in cfg["statusLine"]["command"], cfg["statusLine"]
           print("settings ok")
           EOF
           test "$(git -C ~/obsidian-brain rev-list --count HEAD)" = 1
           test -z "$(git -C ~/obsidian-brain remote)"
-      - name: The installed hook blocks a commit with a secret
+      - name: The configured status line runs
         run: |
-          git config --global user.name ci
-          git config --global user.email ci@example.invalid
-          repo="$(mktemp -d)"
-          git -C "$repo" init -q
-          printf 'KEY = "%s%s"\n' AKIA IOSFODNN7EXAMPLE > "$repo/app.py"
-          git -C "$repo" add app.py
-          hook="$(python3 -c 'import json,os; c=json.load(open(os.path.expanduser("~/.claude/settings.json"))); print([h["command"] for g in c["hooks"]["PreToolUse"] for h in g["hooks"] if "secret_guard" in h["command"]][0])')"
-          payload="$(python3 -c 'import json,sys; print(json.dumps({"tool_input": {"command": "git commit -m x"}, "cwd": sys.argv[1]}))' "$repo")"
-          set +e
-          printf '%s' "$payload" | bash -c "$hook"
-          code=$?
-          set -e
-          test "$code" = 2
+          cmd="$(python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.claude/settings.json")))["statusLine"]["command"])')"
+          payload='{"model": {"display_name": "Opus 5.5"}, "effort": {"level": "xhigh"}, "context_window": {"used_percentage": 42}, "workspace": {"current_dir": "'"$GITHUB_WORKSPACE/claude-qa-setup"'"}}'
+          line="$(printf '%s' "$payload" | bash -c "$cmd")"
+          printf '%s\n' "$line"
+          case "$line" in *"claude-qa-setup"*"🍎 Opus 5.5"*"🧠 xhigh"*"📊 42.0%"*) ;; *) exit 1 ;; esac
