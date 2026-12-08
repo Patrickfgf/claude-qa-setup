@@ -1,0 +1,130 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Git identity for the test repos
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+      - name: Run the suite with the system Python (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          python3 --version
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet pytest
+          /tmp/venv/bin/python -m pytest -q tests/
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: "3.12"
+      - name: Run the suite (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install --quiet pytest
+          python -m pytest -q tests/
+
+  install-ubuntu:
+    # A real install into the runner's own home, as on a fresh Ubuntu notebook whose
+    # account already synced a skill of its own.
+    name: install.py end to end (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: claude-qa-setup
+      - name: Dry run writes nothing
+        run: |
+          python3 claude-qa-setup/install.py --dry-run
+          test ! -e ~/.claude/settings.json
+          test ! -e ~/obsidian-brain
+      - name: A skill the account synced before the install
+        run: |
+          mkdir -p ~/.claude/skills/synced/bucket-1/company-skill
+          printf -- '---\nname: company-skill\n---\n\nfrom the account\n' \
+            > ~/.claude/skills/synced/bucket-1/company-skill/SKILL.md
+          sha256sum ~/.claude/skills/synced/bucket-1/company-skill/SKILL.md > /tmp/synced.sha
+      - name: Install, then install again (idempotent)
+        run: |
+          python3 claude-qa-setup/install.py
+          python3 claude-qa-setup/install.py
+      - name: Skills, links, settings and vault are in place
+        run: |
+          test -L ~/.claude/scripts
+          test -L ~/.claude/skills/resume
+          test -L ~/.claude/skills/end-session
+          test -f ~/.claude/skills/brainstorming/SKILL.md
+          test -x ~/.claude/skills/brainstorming/scripts/start-server.sh
+          test -f ~/.claude/skills/writing-plans/SKILL.md
+          sha256sum -c /tmp/synced.sha
+          test "$(ls ~/.claude/skills/synced/bucket-1)" = company-skill
+          python3 - <<'EOF'
+          import json, os
+          cfg = json.load(open(os.path.expanduser("~/.claude/settings.json"), encoding="utf-8"))
+          assert set(cfg) == {"env", "statusLine", "hooks"}, sorted(cfg)
+          assert set(cfg["hooks"]) == {"SessionEnd"}, cfg["hooks"]
+          end = [h["command"] for g in cfg["hooks"]["SessionEnd"] for h in g["hooks"]]
+          assert len(end) == 1 and "session_end_log.py" in end[0], end
+          assert cfg["env"]["BRAIN_SETUP_DIR"].endswith("claude-qa-setup"), cfg["env"]
+          assert cfg["env"]["BRAIN_LOCAL_ONLY"] == "1", cfg["env"]
+          assert "statusline.py" in cfg["statusLine"]["command"], cfg["statusLine"]
+          print("settings ok")
+          EOF
+          test "$(git -C ~/obsidian-brain rev-list --count HEAD)" = 1
+          test -z "$(git -C ~/obsidian-brain remote)"
+      - name: The configured status line runs
+        run: |
+          cmd="$(python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.claude/settings.json")))["statusLine"]["command"])')"
+          payload='{"model": {"display_name": "Opus 5.5"}, "effort": {"level": "xhigh"}, "context_window": {"used_percentage": 42}, "workspace": {"current_dir": "'"$GITHUB_WORKSPACE/claude-qa-setup"'"}}'
+          line="$(printf '%s' "$payload" | bash -c "$cmd")"
+          printf '%s\n' "$line"
+          case "$line" in *"claude-qa-setup"*"🍎 Opus 5.5"*"🧠 xhigh"*"📊 42.0%"*) ;; *) exit 1 ;; esac
+      - name: The brainstorming companion uses an unpredictable private session dir
+        working-directory: claude-qa-setup/skills/brainstorming/scripts
+        run: |
+          info="$(./start-server.sh --background)"
+          printf '%s\n' "$info"
+          session="$(printf '%s' "$info" | python3 -c 'import json,os,sys; print(os.path.dirname(json.load(sys.stdin)["state_dir"]))')"
+          case "$session" in /tmp/brainstorm-*) ;; *) exit 1 ;; esac
+          if printf '%s' "$session" | grep -Eq '^/tmp/brainstorm-[0-9]+-[0-9]+$'; then exit 1; fi
+          test "$(stat -c %a "$session")" = 700
+          ./stop-server.sh "$session"
+      - name: The brainstorming server never reuses a key from a file
+        working-directory: claude-qa-setup/skills/brainstorming/scripts
+        run: |
+          serve() {  # start with token file $1, wait for the start line, stop
+            dir="$(mktemp -d)"
+            BRAINSTORM_DIR="$dir" BRAINSTORM_TOKEN_FILE="$1" BRAINSTORM_PORT_FILE="$1.port" \
+              BRAINSTORM_PORT=0 node server.cjs > "$dir/out" 2>&1 &
+            pid=$!
+            timeout 10 bash -c "until grep -q server-started '$dir/out'; do sleep 0.2; done"
+            kill "$pid"
+            wait "$pid" 2>/dev/null || true
+          }
+          known="$(printf 'a%.0s' $(seq 64))"
+          key="$(mktemp -d)/.last-token"
+          printf '%s' "$known" > "$key"; chmod 644 "$key"   # as git checks out a shipped file
+          serve "$key"
+          test "$(cat "$key")" != "$known"
+          printf '%s' "$known" > "$key"; chmod 600 "$key"   # owner-only (umask 077, a tarball)
+          serve "$key"
+          test "$(cat "$key")" != "$known"
